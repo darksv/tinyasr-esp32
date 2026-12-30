@@ -21,7 +21,7 @@ struct Arena { p: *mut u8, size: usize, at: usize, peak: usize, top: usize }
 #[repr(C)]
 struct Encoder {
     dir: *const u8, entries: i32, hash: [u32; 560], fast: Arena, slow: Arena, calib: [f32; CALIB], block: i32, calibrate: i32,
-    tanh: [f32; 1025], sigm: [f32; 1025], swoosh: [[i16; 4096]; 2], e8: [u8; 641], e16: [u16; 641], kept: [usize; 8], keep: usize,
+    tanh: [f32; 1025], sigm: [f32; 1025], swoosh: [[i16; 4096]; 2], e8: [u8; 641], e16: [u16; 641], sig: [i8; 4096], kept: [usize; 38], keep: usize,
 }
 unsafe impl Send for Encoder {}
 unsafe extern "C" {

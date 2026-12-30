@@ -34,7 +34,7 @@ typedef struct {
     int8_t *tile[2], *q, *key, *v, *g, *y; float *sq, *sk, *pq, *pt, *gs, *buf[2], scale, top[2];
     int part;
     int8_t *sig; k_row_t *rows; float unit, smax;  // of the gates
-    int8_t *dw, *chunk; float *dws, *dwb, *chs, *chb, *edge;
+    int8_t *dw, *chunk; float *dws, *dwb, *chs, *chb, *edges; const uint8_t *edge;  // edge: int4 codes, a scale for 64
     const int16_t *orig; const float *byp, *bias; float norm;
 } layer_t;
 
@@ -58,6 +58,11 @@ static void add_out(layer_t *L, const lin_t *l, const int8_t *a, float sa, int t
     p.rows = &r;
     k_both(add_job, &p);
 }
+
+// swoosh in the scale of the result, for values in steps of 1 / unit
+typedef struct { const int16_t *swoosh; int8_t *tab; float unit, mul; } table_t;
+static void table_job(void *arg, int c) { const table_t *p = arg; FOR2(i, 4096, c) p->tab[i] = swoosh8(p->swoosh, (i - 2048) / p->unit, p->mul); }
+static void swoosh_table(encoder_t *e, int8_t *tab, float unit, float scale) { table_t p = {e->swoosh[0], tab, unit, swoosh_mul(scale)}; k_both(table_job, &p); }
 
 static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
     encoder_t *e = L->e;
@@ -89,7 +94,7 @@ static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
         if (pass) {
             float scale = scale_of(e, slot);
             while (unit > 1 && 2047 / unit * 0.92f < scale * 127 + 0.1f) unit /= 2;
-            for (int i = 0; i < 4096; i++) tab[i] = swoosh8(e->swoosh[0], (i - 2048) / unit, swoosh_mul(scale));
+            swoosh_table(e, tab, unit, scale);
             for (int i = 0; i < L->t; i++) rows[i] = row_scale(row_unit(smax, unit) * L->sa[i]);
         }
         for (int t = 0; t < L->t; t += rb) {
@@ -284,6 +289,7 @@ static void gate_job(void *arg, int c) {
 }
 // Both kernels of the module as one (the causal one ends at the centre of the other); at the ends of the segment the
 // second one is scaled, so there it is computed once more on its own.
+static float edge(const layer_t *L, size_t at) { return ((L->edge[at / 2] >> (at & 1) * 4 & 15) - 8) * L->edges[at / 64]; }
 static void depthwise_job(void *arg, int c) {
     layer_t *L = arg;
     ACC o[16], o2[16];
@@ -301,8 +307,8 @@ static void depthwise_job(void *arg, int c) {
             if (l >= 0 || r >= 0) {
                 k_depthwise(g, w2, o2, k, d);
                 for (int j = 0; j < 16; j++) {
-                    const float *ed = L->edge + (size_t)(p * 16 + j) * k;
-                    v[j] += (o2[j] * s2[j] + b2[j]) * ((l >= 0 ? ed[l] : 0) + (r >= 0 ? ed[(size_t)d * k + r] : 0));
+                    size_t ed = (size_t)(p * 16 + j) * k;
+                    v[j] += (o2[j] * s2[j] + b2[j]) * ((l >= 0 ? edge(L, ed + l) : 0) + (r >= 0 ? edge(L, (size_t)d * k + ed + r) : 0));
                 }
             }
             if (L->y) { int8_t *y = L->y + (size_t)i * d + p * 16; for (int j = 0; j < 16; j++) y[j] = swoosh8(L->e->swoosh[1], v[j], mul); }
@@ -316,25 +322,24 @@ static void row4(const entry_t *t, const uint8_t *q, int r, int n, float *out) {
     size_t at = (size_t)r * t->k;
     for (int i = 0; i < n; i++, at++) out[i] = ((at & 1 ? q[at / 2] >> 4 : q[at / 2] & 15) - 8) * f16(s[i / 64]);
 }
-static void kernel8(const float *w, int k, int8_t *q, float *s, float sg) {  // one channel into its lane
+static void kernel8(const float *w, int k, int8_t *q, float *s) {  // one channel into its lane
     float m = 1e-9f;
     for (int u = 0; u < k; u++) m = maxf(m, fabsf(w[u]));
     for (int u = 0; u < k; u++) q[u * 16] = (int8_t)fround(w[u] * 127 / m);
-    *s = m / 127 * sg / K_ONE;
+    *s = m / 127 / K_ONE;
 }
-typedef struct { layer_t *L; const entry_t *ec, *eh, *ee; const uint8_t *qc, *qh, *qe; } prepare_t;
+typedef struct { layer_t *L; const entry_t *ec, *eh; const uint8_t *qc, *qh; } prepare_t;
 static void prepare_job(void *arg, int core) {
     const prepare_t *p = arg;
     layer_t *L = p->L;
     int d = L->d, k = L->k, half = k / 2 + 1;
-    row4(p->ee, p->qe, core, d * k, L->edge + (size_t)core * d * k);
     FOR2(c, d, core) {
         float w[64], w2[64];
         size_t at = (size_t)(c / 16) * k * 16 + c % 16;
         row4(p->eh, p->qh, c, k, w); row4(p->ec, p->qc, c, half, w2);
-        kernel8(w, k, L->chunk + at, L->chs + c, L->gs[c]);
+        kernel8(w, k, L->chunk + at, L->chs + c);
         for (int u = 0; u < half; u++) w[u] += w2[u];
-        kernel8(w, k, L->dw + at, L->dws + c, L->gs[c]);
+        kernel8(w, k, L->dw + at, L->dws + c);
         L->dwb[c] += L->chb[c];
     }
 }
@@ -354,10 +359,9 @@ static int convolution(layer_t *L, int n) {
     tiles(e, L->tile, d * 32);
     for (int c = 0; c < 2; c++) L->buf[c] = fast(e, L->t * 64);
     if (!L->in.n || !L->tile[1] || !L->buf[1]) return 0;
-    L->sig = fast(e, 4096); L->rows = fast(e, 2 * L->t * sizeof(k_row_t));
-    if (!L->sig || !L->rows) return 0;
+    L->sig = e->sig; L->rows = fast(e, 2 * L->t * sizeof(k_row_t));
+    if (!L->rows) return 0;
     rows8(L);
-    for (int i = 0; i < 4096; i++) L->sig[i] = (int8_t)fround(127 * sigmoid_t(e, (i - 2048) / 128.0f));
     float top = 1e-9f;
     for (int i = 0; i < L->t; i++) top = maxf(top, L->sa[i]);
     // 16 bits hold any sum; the bias, too
@@ -369,16 +373,30 @@ static int convolution(layer_t *L, int n) {
     int8_t *y = fast(e, (size_t)L->t * d);
     m2 = mark(e);
     const entry_t *ec = NAME(".causal"), *eh = NAME(".chunk"), *ee = NAME(".edge"), *bc = NAME(".causal.b"), *bh = NAME(".chunk.b");
-    L->dw = fast(e, d * k); L->chunk = fast(e, d * k); L->dws = fast(e, d * 4); L->chs = fast(e, d * 4);
-    L->edge = slow(e, (size_t)2 * d * k * 4);
-    if (!L->edge || !y || !ec || !eh || !ee || !bc || !bh) return 0;
-    L->dwb = floats(e, bc); L->chb = floats(e, bh);
-    const uint8_t *qc = codes(e, ec, NULL), *qh = codes(e, eh, NULL), *qe = codes(e, ee, NULL);
-    if (!qe) return 0;
-    // the image's window must not move under both cores
-    near_(ec);
-    prepare_t pr = {L, ec, eh, ee, qc, qh, qe};
-    k_both(prepare_job, &pr);
+    if (!y || !ec || !eh || !ee || !bc || !bh) return 0;
+    // both kernels, their scales and biases in one block, and the codes of the edges
+    size_t dk = (size_t)d * k, block = 2 * dk + 4 * d * 4;
+    int kept = ENC_KEPT + (L->slot - 1 - ENC_FRONT) / ENC_SLOTS * 2 + n - 1;
+    L->dw = fast(e, block); L->edges = fast(e, dk / 32 * 4);
+    if (!L->dw || !L->edges) return 0;
+    L->chunk = L->dw + dk; L->dws = (float *)(L->chunk + dk); L->chs = L->dws + d; L->dwb = L->chs + d; L->chb = L->dwb + d;
+    L->edge = e->kept[kept];
+    if (L->edge) memcpy(L->dw, L->edge + dk, block);
+    else {
+        const uint8_t *qc = codes(e, ec, NULL), *qh = codes(e, eh, NULL), *qe = codes(e, ee, NULL);
+        float *b1 = floats(e, bc), *b2 = floats(e, bh);
+        if (!qe || !b1 || !b2) return 0;
+        memcpy(L->dwb, b1, d * 4); memcpy(L->chb, b2, d * 4);
+        // the image's window must not move under both cores
+        near_(ec);
+        prepare_t pr = {L, ec, eh, qc, qh};
+        k_both(prepare_job, &pr);
+        uint8_t *to = keep(e, kept, dk + block);
+        if (to) { memcpy(to, qe, dk); memcpy(to + dk, L->dw, block); }
+        L->edge = qe;
+    }
+    halves(ee->s, L->edges, (int)(dk / 32));
+    for (int c = 0; c < d; c++) { L->dws[c] *= L->gs[c]; L->chs[c] *= L->gs[c]; }
     if (e->calibrate) { L->y = NULL; L->top[0] = L->top[1] = 0; k_both(depthwise_job, L); raise_to(e, slot, maxf(L->top[0], L->top[1])); }
     L->y = y; L->scale = scale_of(e, slot);
     k_both(depthwise_job, L);
@@ -629,7 +647,7 @@ static int front_block(encoder_t *e, const float *feats, int n0, int r0, int r1,
     if (e->calibrate) { e->calibrate = 2; k_both(next_job, &p); e->calibrate = 1; raise_to(e, 1 + PW, maxf(p.top[0], p.top[1])); }
     p.scale = scale_of(e, 1 + PW);
     while (p.unit > 1 && 2047 / p.unit * 0.92f < p.scale * 127 + 0.1f) p.unit /= 2;
-    for (int i = 0; i < 4096; i++) p.tab[i] = swoosh8(e->swoosh[0], (i - 2048) / p.unit, swoosh_mul(p.scale));
+    swoosh_table(e, p.tab, p.unit, p.scale);
     for (int q = 0; q < a.n / 16; q++) out16(p.oa + q, &a, q, p.unit, p.smax);
     float sb = largest_scale(&b);
     for (int q = 0; q < b.n / 16; q++) out16(p.ob + q, &b, q, 128 / p.sx, sb);
@@ -694,6 +712,14 @@ static void comb_job(void *arg, int c) {
         for (int j = 0; j < p->d; j++) x[j] = q16(x[j] + (y[j] - x[j]) * p->w[j]);
     }
 }
+typedef struct { const int16_t *full; const float *w; float *out, sx; int n, total; } last_t;
+static void last_job(void *arg, int c) {
+    const last_t *p = arg;
+    FOR2(i, (p->n + 1) / 2, c) for (int j = 0; j < p->total; j++) {
+        const int16_t *a = p->full + (size_t)2 * i * p->total + j, *b = 2 * i + 1 < p->n ? a + p->total : a;
+        p->out[(size_t)i * p->total + j] = (p->w[0] * *a + p->w[1] * *b) * p->sx;
+    }
+}
 int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
     const entry_t *ce = find(e, "config");
     float cfg[32];
@@ -747,10 +773,8 @@ int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
     }
     const float *w = floats(e, find(e, "down"));
     if (!w) return 0;
-    for (int i = 0; i < (n + 1) / 2; i++) for (int j = 0; j < total; j++) {
-        const int16_t *a = full + (size_t)2 * i * total + j, *b = 2 * i + 1 < n ? a + total : a;
-        *out++ = (w[0] * *a + w[1] * *b) * sx;
-    }
+    last_t last = {full, w, out, sx, n, total};
+    k_both(last_job, &last);
     return (n + 1) / 2;
 }
 
@@ -771,6 +795,7 @@ const char *encoder_init(encoder_t *e, void *pf, size_t nf, void *ps, size_t ns)
     if (c && c->n == ENC_CALIB) memcpy(e->calib, k_image(c->off, sizeof e->calib), sizeof e->calib);
     else if (c) return "calibration of another version";
     for (int i = 0; i <= 1024; i++) { e->tanh_[i] = tanhf((i - 512) / 128.0f); e->sigm[i] = 1 / (1 + expf(-(i - 512) / 64.0f)); }
+    for (int i = 0; i < 4096; i++) e->sig[i] = (int8_t)fround(127 * sigmoid_t(e, (i - 2048) / 128.0f));
     for (int r = 0; r < 2; r++) for (int i = 0; i < 4096; i++) e->swoosh[r][i] = q16(2048 * swoosh_f((i - 2048) / 128.0f, r));
     for (int i = 0; i <= 640; i++) { e->e8[i] = (uint8_t)lrintf(127 * expf(-i / 64.0f)); e->e16[i] = (uint16_t)lrintf(65535 * expf(-i / 64.0f)); }
     return NULL;

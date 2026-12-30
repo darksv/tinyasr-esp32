@@ -184,6 +184,14 @@ static void open_two(encoder_t *e, const entry_t *ta, const entry_t *tb, int dir
 static lin_t matrix(encoder_t *e, const entry_t *t) { return open_matrix(e, t, 0); }
 static lin_t direct(encoder_t *e, const entry_t *t) { return open_matrix(e, t, 1); }
 // The next megabyte of the image from t stays in reach of all that follows.
+// A place for n bytes at the end of slow memory, or none.
+static uint8_t *keep(encoder_t *e, int slot, size_t n) {
+    size_t room = (n + 32 + 63) & ~(size_t)63;
+    if (e->slow.at + e->keep + room + (128 << 10) > e->slow.size) return NULL;
+    uint8_t *w = e->slow.p + ((e->slow.size - e->keep - room) & ~(size_t)63);
+    e->keep = e->slow.p + e->slow.size - w;
+    return e->kept[slot] = w;
+}
 static void near_(const entry_t *t) { if (t) k_image(t->off, 1 << 20); }
 // Before a pass over the panels, on each core.
 static void rewind_(const lin_t *l, int c) { if (l->in) rewind_core(l->in, c); }

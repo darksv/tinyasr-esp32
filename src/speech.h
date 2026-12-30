@@ -44,6 +44,8 @@ typedef struct {
 enum { TAIL = 4800 };                              // silence added after a piece
 #define SPEECH_PIECE(longest) (((size_t)SPEECH_SAMPLES(longest) * 2) + ((size_t)(SPEECH_SAMPLES(longest) + TAIL) / 160 + 2) * MEL * 4 + ((size_t)(SPEECH_SAMPLES(longest) + TAIL) / FRAME + 2) * 512 * 4)
 const char *speech_init(speech_t *s, void *fast, size_t nfast, void *slow, size_t nslow, int chunks, int longest);
+// Loads what stays in memory from piece to piece, so that the first piece is as fast as the others.
+void speech_warm(speech_t *s);
 // The next CHUNK samples, from the task of the microphone.
 void speech_push(speech_t *s, const int16_t *x);
 // Transcribes a piece if one is ready (finish: whatever is left). Returns the length of its text; -1: nothing to do yet.

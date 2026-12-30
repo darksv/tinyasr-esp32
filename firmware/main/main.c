@@ -80,6 +80,8 @@ void asr_push(const int16_t *x) {
 int asr_speaking(void) { return asr.speaking; }
 int asr_busy(void) { return busy; }
 int asr_next(char *text, int size) {
+    static int warm;
+    if (!warm) { warm = 1; speech_warm(&asr); }
     int64_t t = esp_timer_get_time();
     busy = 1;
     int n = speech_next(&asr, 0, text, size);
@@ -87,7 +89,7 @@ int asr_next(char *text, int size) {
     if (n < 0) return n;
     float s = (esp_timer_get_time() - t) / 1e6f, late = (asr.head - asr.from) * 0.032f;
     printf("%.1f s heard, %.1f s behind: %.2f s for %.2f s (%.2f), encoder %.2f s, %d tokens:%s\n", asr.head * 0.032f, late, s, asr.seconds, s / asr.seconds, asr.encoder, asr.tokens, text);
-    printf("   decoder %.2f s; stack left %u; internal %u KB wanted, PSRAM %u KB\n", s - asr.encoder, (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)(asr.enc.fast.peak >> 10), (unsigned)(asr.enc.slow.peak >> 10));
+    printf("   decoder %.2f s; stack left %u; internal %u KB wanted, PSRAM %u KB + %u kept\n", s - asr.encoder, (unsigned)uxTaskGetStackHighWaterMark(NULL), (unsigned)(asr.enc.fast.peak >> 10), (unsigned)(asr.enc.slow.peak >> 10), (unsigned)(asr.enc.keep >> 10));
 #ifdef ENCODER_TIMES
     void encoder_times(void);
     encoder_times();

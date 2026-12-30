@@ -5,11 +5,13 @@
 #include "speech.h"
 int live_run(const int16_t *x, int n, int longest, char *out, int size) {
     static speech_t s;
-    enum { RING = 1248, NS = 32 << 20 };
+    enum { RING = 1248 };
+    size_t NS = (size_t)(getenv("SLOW") ? atoi(getenv("SLOW")) : 32 << 10) << 10;  // KB of PSRAM
     int nf = (getenv("FAST") ? atoi(getenv("FAST")) : 240) << 10;  // KB of internal memory
     void *f = _aligned_malloc(nf, 64), *p = _aligned_malloc(NS, 64);
     const char *err = speech_init(&s, f, nf, p, NS, RING, longest);
     if (err) { snprintf(out, size, "%s", err); return 0; }
+    if (getenv("WARM")) speech_warm(&s);
     encoder_states = getenv("STATES") != NULL;
     int at = 0, behind = getenv("BEHIND") ? atoi(getenv("BEHIND")) : 0;  // chunks waiting before a piece is taken
     for (int i = 0;;) {
@@ -19,6 +21,6 @@ int live_run(const int16_t *x, int n, int longest, char *out, int size) {
         static const int16_t silence[CHUNK];
         if (!last) { speech_push(&s, i + CHUNK > n ? silence : x + i); i += CHUNK; }
     }
-    fprintf(stderr, "%d tokens, %d passes; PSRAM %d KB for the models\n", decoder_steps, decoder_passes, (int)(s.enc.slow.peak >> 10));
+    fprintf(stderr, "%d tokens, %d passes; PSRAM %d KB for the models, %d KB kept\n", decoder_steps, decoder_passes, (int)(s.enc.slow.peak >> 10), (int)(s.enc.keep >> 10));
     return at;
 }

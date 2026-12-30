@@ -255,6 +255,12 @@ static int next_piece(speech_t *s, int finish, uint32_t *a, uint32_t *b) {
     *b = n;
     return finish;
 }
+void speech_warm(speech_t *s) {
+    int16_t ids[8], frames[8];
+    memset(s->feats, 0, 32 * MEL * 4);
+    int t = encoder_run(&s->enc, s->feats, 32, s->out);
+    if (t) decoder_run(&s->enc, s->out, t, ids, frames, 8);
+}
 int speech_next(speech_t *s, int finish, char *text, int size) {
     uint32_t a, b;
     if (!next_piece(s, finish, &a, &b)) return -1;

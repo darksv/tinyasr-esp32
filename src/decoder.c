@@ -9,15 +9,15 @@ static lin_t loaded(encoder_t *e, const char *name, int slot) {
     const entry_t *t = find(e, name);
     lin_t l = open_matrix(e, t, 2);
     if (!l.n) return l;
-    size_t n = (size_t)l.n * l.k >> (l.kind == LIN4), room = (n + 32 + 63) & ~(size_t)63;
+    size_t n = (size_t)l.n * l.k >> (l.kind == LIN4);
     if (e->kept[slot]) { l.w = e->kept[slot]; return l; }
-    int keep = e->slow.at + e->keep + room + (128 << 10) <= e->slow.size;
-    uint8_t *w = keep ? e->slow.p + ((e->slow.size - e->keep - room) & ~(size_t)63) : slow(e, n);
+    uint8_t *w = keep(e, slot, n);
+    if (!w) w = slow(e, n);
     if (!w) { l.n = 0; return l; }
     if (l.kind == LIN4) { if (!codes(e, t, w)) l.n = 0; }
     // in parts: the image is seen through a window
     else for (size_t i = 0; i < n; i += 1 << 18) memcpy(w + i, k_image(t->off + (uint32_t)i, 1 << 18 < n - i ? 1 << 18 : (uint32_t)(n - i)), 1 << 18 < n - i ? 1 << 18 : n - i);
-    if (keep) { e->keep = e->slow.p + e->slow.size - w; e->kept[slot] = w; }
+    if (!l.n) e->kept[slot] = NULL;
     l.w = w;
     return l;
 }
