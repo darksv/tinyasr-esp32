@@ -1,0 +1,52 @@
+#include "kernels.h"
+#include <immintrin.h>
+#include <string.h>
+
+uint64_t k_sums, k_saturated;  // panels of 16 sums, and those where at least one sum left 20 bits
+
+int k_wide;                    // for experiments: 32-bit sums
+#define TOP 524287
+static void sat(const int8_t *a, const int8_t *w, int32_t *o, int n, int astride) {
+    for (int l = 0; l < 16; l++) o[l] = 0;
+    for (int p = 0; p < n; p++)
+        for (int l = 0; l < 16; l++) {
+            int32_t v = o[l] + (astride ? a[p * astride + l] : a[p]) * w[p * 16 + l];
+            o[l] = v > TOP ? TOP : v < -TOP - 1 ? -TOP - 1 : v;
+        }
+}
+static void sums(const int8_t *a, const int8_t *w, int32_t *o, int n, int astride) {
+    __m256i s0 = _mm256_setzero_si256(), s1 = s0, lo = s0, hi = s0;
+    for (int p = 0; p < n; p++) {
+        __m256i x = astride ? _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(a + p * astride))) : _mm256_set1_epi16(a[p]);
+        __m256i m = _mm256_mullo_epi16(x, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w + p * 16))));
+        s0 = _mm256_add_epi32(s0, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(m)));
+        s1 = _mm256_add_epi32(s1, _mm256_cvtepi16_epi32(_mm256_extracti128_si256(m, 1)));
+        lo = _mm256_min_epi32(lo, _mm256_min_epi32(s0, s1));
+        hi = _mm256_max_epi32(hi, _mm256_max_epi32(s0, s1));
+    }
+    _mm256_storeu_si256((__m256i *)o, s0);
+    _mm256_storeu_si256((__m256i *)(o + 8), s1);
+    k_sums++;
+    __m256i out = _mm256_or_si256(_mm256_cmpgt_epi32(hi, _mm256_set1_epi32(TOP)), _mm256_cmpgt_epi32(_mm256_set1_epi32(-TOP - 1), lo));
+    if (!_mm256_testz_si256(out, out)) { k_saturated++; if (!k_wide) sat(a, w, o, n, astride); }
+}
+void k_panel(const int8_t *a, const int8_t *w, int32_t *out, int k32) { sums(a, w, out, k32 * 32, 0); }
+void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int taps, int stride) { sums(x, w, out, taps, stride); }
+void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups) {
+    for (int i = 0; i < groups * 1024; i++) {
+        int c = ((i & 1 ? src[i / 2] >> 4 : src[i / 2] & 15) - 8) * 16;
+        dst[i] = (int8_t)((c * f[i / 1024 * 16 + (i & 15)]) >> 7);
+    }
+}
+void k_huffman(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words) {
+    uint64_t acc = in[0] | (uint64_t)in[1] << 32;
+    int n = 0;
+    in += 2;
+    for (int i = 0; i < words * 4; i++) {
+        uint16_t e = tab[(acc >> n) & 4095];
+        *out++ = (uint8_t)e;
+        n += e >> 8;
+        if (n >= 32) { acc = acc >> 32 | (uint64_t)*in++ << 32; n -= 32; }
+    }
+}
+void k_both(void (*f)(void *, int), void *arg) { f(arg, 0); f(arg, 1); }
