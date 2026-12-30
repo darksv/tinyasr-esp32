@@ -68,8 +68,9 @@ static const entry_t *layer_entry(encoder_t *e, const char *layer, const char *n
     return find(e, s);
 }
 static void halves(uint32_t off, float *out, int n) {
+    if (!off) { memset(out, 0, n * 4); return; }  // reading at 0 would move the window away from open streams
     const uint16_t *h = (const uint16_t *)k_image(off, n * 2);
-    for (int i = 0; i < n; i++) out[i] = off ? f16(h[i]) : 0;
+    for (int i = 0; i < n; i++) out[i] = f16(h[i]);
 }
 static float *floats(encoder_t *e, const entry_t *t) {
     float *out = t ? fast(e, t->n * 4) : NULL;

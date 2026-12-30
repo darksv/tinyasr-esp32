@@ -33,6 +33,7 @@ unsafe extern "C" {
     static k_saturated: u64;
     static mut k_wide: i32;
     static mut k_image_base: *const u8;
+    static mut k_image_size: u32;
     static mut encoder_front: Option<unsafe extern "C" fn(i32, *mut i8, *mut i8, i32, i32, *const f32, f32)>;
     static mut encoder_trace: Option<unsafe extern "C" fn(*mut i16, i32, f32)>;
 }
@@ -53,6 +54,7 @@ fn load(path: &str) {
     unsafe {
         p.copy_from_nonoverlapping(b.as_ptr(), b.len());
         k_image_base = p;
+        k_image_size = b.len() as u32;
         let mut e: Box<Encoder> = Box::new(std::mem::zeroed());
         let err = encoder_init(&mut *e, aligned(FAST), FAST, aligned(SLOW), SLOW);
         assert!(err.is_null(), "{:?}", std::ffi::CStr::from_ptr(err));

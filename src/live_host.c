@@ -6,9 +6,11 @@
 int live_run(const int16_t *x, int n, int longest, char *out, int size) {
     static speech_t s;
     enum { RING = 1248, NS = 32 << 20 };
-    void *f = _aligned_malloc(240 << 10, 64), *p = _aligned_malloc(NS, 64);
-    const char *err = speech_init(&s, f, 240 << 10, p, NS, RING, longest);
+    int nf = (getenv("FAST") ? atoi(getenv("FAST")) : 240) << 10;  // KB of internal memory
+    void *f = _aligned_malloc(nf, 64), *p = _aligned_malloc(NS, 64);
+    const char *err = speech_init(&s, f, nf, p, NS, RING, longest);
     if (err) { snprintf(out, size, "%s", err); return 0; }
+    encoder_states = getenv("STATES") != NULL;
     int at = 0, behind = getenv("BEHIND") ? atoi(getenv("BEHIND")) : 0;  // chunks waiting before a piece is taken
     for (int i = 0;;) {
         int last = i + CHUNK > n && !s.waiting, k = last || (int)(s.head - s.from) >= behind ? speech_next(&s, last, out + at, size - at) : -1;

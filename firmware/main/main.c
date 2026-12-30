@@ -34,8 +34,46 @@ static void test_task(void *x) {
 #define MIC_TASK mic_task
 #endif
 
+#ifdef RECORD
+// tools/record.py gets the audio exactly as the recognizer has it
+#include "driver/usb_serial_jtag.h"
+static volatile int recorded;
+static void usb(const char *s, int n) { while (n > 0) { int k = usb_serial_jtag_write_bytes(s, n, portMAX_DELAY); s += k; n -= k; } }
+static void record_task(void *x) {
+    enum { N = 1096 };
+    static char line[6 + CHUNK * 4 + 1];
+    int64_t t0 = 0;
+    uint32_t h0 = 0;
+    while (asr.head < N) {
+        if (!t0 && asr.head) { t0 = esp_timer_get_time(); h0 = asr.head; }
+        vTaskDelay(1);
+    }
+    double t = (esp_timer_get_time() - t0) / 1e6;
+    printf("\nclock: %.2f s of audio in %.2f s\n", (asr.head - h0) * 0.032, t);
+    recorded = 1;  // the ring stays as it is; rows can be lost on the way, so all are sent several times
+    vTaskDelay(pdMS_TO_TICKS(100));
+    usb_serial_jtag_driver_config_t uc = {.tx_buffer_size = 8192, .rx_buffer_size = 256};
+    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&uc));
+    for (int j = 0; j < 4 * N; j++) {
+        int i = j % N;
+        line[0] = '\n'; line[1] = '#';
+        for (int k = 0; k < 4; k++) line[2 + k] = "0123456789abcdef"[i >> (12 - k * 4) & 15];
+        for (int k = 0; k < CHUNK * 4; k++) line[6 + k] = "0123456789abcdef"[(uint16_t)asr.ring[i * CHUNK + k / 4] >> (12 - k % 4 * 4) & 15];
+        line[6 + CHUNK * 4] = '\n';
+        usb(line, sizeof line);
+    }
+    usb("\nend of recording\n", 18);
+    vTaskDelete(NULL);
+}
+#endif
+
 void sleep_ms(int ms) { vTaskDelay(pdMS_TO_TICKS(ms) + 1); }
-void asr_push(const int16_t *x) { speech_push(&asr, x); }
+void asr_push(const int16_t *x) {
+#ifdef RECORD
+    if (recorded) return;
+#endif
+    speech_push(&asr, x);
+}
 int asr_speaking(void) { return asr.speaking; }
 int asr_busy(void) { return busy; }
 int asr_next(char *text, int size) {
@@ -56,6 +94,13 @@ int asr_next(char *text, int size) {
     return n;
 }
 void app_main(void) {
+#ifdef STATES
+    encoder_states = 1;
+#endif
+#ifdef CHECK
+    void kernels_check(void);
+    kernels_check();
+#endif
     const char *err = board_init();
     printf("board: %s\n", err ? err : "ok");
     xTaskCreatePinnedToCore(status_task, "status", 4096, NULL, 3, NULL, 0);
@@ -69,6 +114,9 @@ void app_main(void) {
         err = pf && ps ? speech_init(&asr, pf, nf, ps, ns, 1248, 468) : "out of memory";
         printf("recognizer: %s; internal %u KB (%u left), PSRAM %u KB of which %u for the models\n", err ? err : "ok", (unsigned)(nf >> 10), (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >> 10), (unsigned)(ns >> 10), (unsigned)(asr.enc.slow.size >> 10));
         if (!err) t = xTaskCreateStaticPinnedToCore(MIC_TASK, "mic", sizeof stack, NULL, 6, stack, &tcb, 0), (void)t;
+#ifdef RECORD
+        if (!err) xTaskCreatePinnedToCore(record_task, "record", 4096, NULL, 4, NULL, 0);
+#endif
     }
     app_run(err);
 }

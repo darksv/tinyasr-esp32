@@ -400,17 +400,46 @@ static void record(layer_t *L) {
 }
 #ifndef ESP_PLATFORM
 void (*encoder_trace)(int16_t *x, int n, float sx);  // the state after the front end and after every module
-#define TRACE(x, n, sx) (encoder_trace ? encoder_trace(x, (int)(n), sx) : (void)0, 1)
-#else
-#define TRACE(x, n, sx) 1
-#endif
-#ifndef ESP_PLATFORM
 // an image inside the front end: rows x row values, each row with a scale (or all with s1)
 void (*encoder_front)(int stage, int8_t *y, int8_t *lo, int rows, int row, const float *s, float s1);
-#define FRONT(...) (encoder_front ? encoder_front(__VA_ARGS__) : (void)0)
+#define TRACE(x, n, sx) (state16(x, (int)(n), sx), encoder_trace ? encoder_trace(x, (int)(n), sx) : (void)0, 1)
+#define FRONT(...) (state8(__VA_ARGS__), encoder_front ? encoder_front(__VA_ARGS__) : (void)0)
 #else
-#define FRONT(...) (void)0
+#define TRACE(x, n, sx) (state16(x, (int)(n), sx), 1)
+#define FRONT(...) state8(__VA_ARGS__)
 #endif
+// To compare the board with the PC (tools/states.py): the energy of a state and its sums with 16 patterns of random signs
+int encoder_states;
+typedef struct { uint32_t r; double e, p[16]; int n; } state_t;
+static void state_add(state_t *s, float v) {
+    s->r ^= s->r << 13; s->r ^= s->r >> 17; s->r ^= s->r << 5;
+    s->e += (double)v * v; s->n++;
+    for (int i = 0; i < 16; i++) s->p[i] += s->r >> (i + 8) & 1 ? v : -v;
+}
+static void state_print(const state_t *s, const char *what) {
+    static int k;
+    printf("state %d %s %d %.7g", k++, what, s->n, s->e);
+    for (int i = 0; i < 16; i++) printf(" %.7g", s->p[i]);
+    printf("\n");
+}
+static void state16(const int16_t *x, int n, float sx) {
+    if (!encoder_states) return;
+    state_t s = {.r = 1};
+    for (int i = 0; i < n; i++) state_add(&s, x[i] * sx);
+    state_print(&s, "layers");
+}
+static void state8(int stage, const int8_t *y, const int8_t *lo, int rows, int row, const float *sr, float s1) {
+    if (!encoder_states) return;
+    state_t s = {.r = 1};
+    for (int i = 0; i < rows; i++) for (int j = 0; j < row; j++) state_add(&s, (y[(size_t)i * row + j] + (lo ? lo[(size_t)i * row + j] / 128.0f : 0)) * (sr ? sr[i] : s1));
+    state_print(&s, stage == 3 ? "convnext" : "conv");
+}
+void state_floats(const char *what, const float *x, int n) {
+    if (!encoder_states) return;
+    state_t s = {.r = 1};
+    for (int i = 0; i < n; i++) state_add(&s, x[i]);
+    state_print(&s, what);
+}
 static int layer(layer_t *L) {
     encoder_t *e = L->e;
     mark_t m = mark(e);

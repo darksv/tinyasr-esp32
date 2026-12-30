@@ -25,6 +25,8 @@ typedef struct {
 // Reads the image through k_image. 0, or what is wrong with it.
 const char *encoder_init(encoder_t *e, void *fast, size_t nfast, void *slow, size_t nslow);
 // feats: t x 80 log-mel features (t >= 9); out: 512 values for each of the returned frames (25 a second), 0: out of memory.
+extern int encoder_states;                         // prints a digest of the state after every step
+void state_floats(const char *what, const float *x, int n);
 int encoder_run(encoder_t *e, const float *feats, int t, float *out);
 // CRC-32 of the codes of matrix i, its name hash in *hash; 0 past the end (*hash 0: not a matrix).
 int encoder_crc(encoder_t *e, int i, uint32_t *hash, uint32_t *crc);

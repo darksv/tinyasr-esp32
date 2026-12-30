@@ -263,9 +263,11 @@ int speech_next(speech_t *s, int finish, char *text, int size) {
     s->from = b;
     s->seconds = n / 16000.0f; s->tokens = 0;
     fbank_run(&s->fbank, s->audio, n, TAIL, s->feats);
+    state_floats("features", s->feats, fbank_rows(n + TAIL) * MEL);
     float t0 = now();
     int t = encoder_run(&s->enc, s->feats, fbank_rows(n + TAIL), s->out);
     s->encoder = now() - t0;
+    state_floats("encoder", s->out, t * 512);
     int16_t ids[256], frames[256];
     int k = t ? decoder_run(&s->enc, s->out, t, ids, frames, 256) : -1;
     if (k < 0) { snprintf(text, size, " [out of memory]"); return (int)strlen(text); }
