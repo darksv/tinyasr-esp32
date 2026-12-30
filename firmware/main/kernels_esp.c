@@ -37,6 +37,10 @@ IRAM_ATTR void k_add_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o,
 IRAM_ATTR void k_map_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int rstep, int t, int8_t *h, int hs, const int8_t *mid) {
     for (; t--; a += k32 * 32, r += rstep, h += hs) pie_map_row(a, w, k32, o, r, h, mid);
 }
+void pie_gate(int16_t *a, const int8_t *g, int t, int16_t *lo, int16_t *hi);
+void pie_columns8(const int16_t *a, const int16_t *mul, int sar, int t, int8_t *q, int step);
+void k_gate(int16_t *a, const int8_t *g, int t, int16_t *lo, int16_t *hi) { pie_gate(a, g, t, lo, hi); }
+void k_columns8(const int16_t *a, const int16_t *mul, int sar, int t, int8_t *q, int step) { pie_columns8(a, mul, sar, t, q, step); }
 void pie_patch7(const int8_t *x, const int8_t *w, void *acc, int stride, int skip);
 IRAM_ATTR void k_patch7(const int8_t *x, const int8_t *w, int32_t *out, int stride, int row) {
     uint32_t acc[16] __attribute__((aligned(16)));

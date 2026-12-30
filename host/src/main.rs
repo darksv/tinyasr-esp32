@@ -11,7 +11,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
-const CALIB: usize = 1 + 4 + 15 * 8;
+const CALIB: usize = 1 + 5 + 15 * 8;
 const FAST: usize = 324 << 10;
 const SLOW: usize = 64 << 20;
 
@@ -178,8 +178,8 @@ fn main() {
             for f in files { text(&m, &pcm(f)); }
             let e = ENC.get().unwrap().lock().unwrap();
             std::fs::write(out, e.calib.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
-            println!("state {:.1}, front end {:.2?}\nlayers (ff1 ff2 ff3 nonlinear sa1 sa2 conv1 conv2):", e.calib[0], &e.calib[1..5]);
-            e.calib[5..].chunks(8).for_each(|c| println!("{c:6.2?}"));
+            println!("state {:.1}, front end {:.2?}\nlayers (ff1 ff2 ff3 nonlinear sa1 sa2 conv1 conv2):", e.calib[0], &e.calib[1..6]);
+            e.calib[6..].chunks(8).for_each(|c| println!("{c:6.2?}"));
         }
         ["dump", image, file, out] => {
             load(image);

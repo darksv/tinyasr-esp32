@@ -20,6 +20,10 @@ typedef struct { _Alignas(16) int16_t mul[16], b[16]; int16_t lo, hi, tmp[38]; }
 void k_add_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int rstep, int t, int16_t *x, int xs);
 // h = mid[clamp(v, lo, hi)]
 void k_map_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int rstep, int t, int8_t *h, int hs, const int8_t *mid);
+// 16 columns of t rows: a = a * g >> 7 (g: 0 to 127); lo, hi: the least and the largest of each column
+void k_gate(int16_t *a, const int8_t *g, int t, int16_t *lo, int16_t *hi);
+// q (rows step apart) = ((a * mul >> sar) + 128) >> 8
+void k_columns8(const int16_t *a, const int16_t *mul, int sar, int t, int8_t *q, int step);
 // 16 sums over taps u of x[u * stride + lane] * w[u * 16 + lane]
 void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int taps, int stride);
 // the same for a 7 x 7 patch: rows of taps x[u * stride + lane], the next row at x + row

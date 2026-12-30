@@ -16,7 +16,7 @@ void timed(const char *name, void (*f)(void *, int), void *arg);
 #define FOR2(i, n, c) for (int i = (c) * (n) / 2; i < ((c) + 1) * (n) / 2; i++)
 #define ACC _Alignas(16) int32_t
 enum { F, LIN4, RAW4, LIN8, ROW8, BYTES };
-enum { FEATS, C0, C1, C2 };                                           // front-end scales
+enum { FEATS, C0, C1, C2, PW };                                           // front-end scales
 enum { FF1, FF2, FF3, NL, SA1, SA2, CV1, CV2 };                // scales of a layer
 typedef struct { uint32_t hash, kind, n, k, off, off2, f, s, b; } entry_t;
 

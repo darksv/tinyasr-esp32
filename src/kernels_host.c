@@ -45,6 +45,17 @@ void k_map_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_r
     int v[16];
     for (; t--; a += k32 * 32, r += rstep, h += hs) { out16(a, w, k32, o, r, v); for (int i = 0; i < 16; i++) h[i] = mid[lim16(v[i], o->lo, o->hi)]; }
 }
+void k_gate(int16_t *a, const int8_t *g, int t, int16_t *lo, int16_t *hi) {
+    for (int l = 0; l < 16; l++) lo[l] = hi[l] = 0;
+    for (int i = 0; i < t * 16; i++) {
+        int v = a[i] = (int16_t)(a[i] * g[i] >> 7), l = i & 15;
+        if (v < lo[l]) lo[l] = (int16_t)v;
+        if (v > hi[l]) hi[l] = (int16_t)v;
+    }
+}
+void k_columns8(const int16_t *a, const int16_t *mul, int sar, int t, int8_t *q, int step) {
+    for (int i = 0; i < t; i++) for (int l = 0; l < 16; l++) q[i * step + l] = (int8_t)(((a[i * 16 + l] * mul[l] >> sar) + 128) >> 8);
+}
 void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int taps, int stride) { sums(x, w, out, taps, stride); }
 void k_patch7(const int8_t *x, const int8_t *w, int32_t *out, int stride, int row) {
     int8_t col[49 * 16];

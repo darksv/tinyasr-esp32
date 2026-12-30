@@ -6,7 +6,7 @@
 
 typedef struct { uint8_t *p; size_t size, at, peak; } arena_t;  // 64-byte aligned; peak counts what did not fit, too
 
-enum { ENC_LAYERS = 15, ENC_SLOTS = 8, ENC_FRONT = 4, ENC_CALIB = 1 + ENC_FRONT + ENC_LAYERS * ENC_SLOTS };
+enum { ENC_LAYERS = 15, ENC_SLOTS = 8, ENC_FRONT = 5, ENC_CALIB = 1 + ENC_FRONT + ENC_LAYERS * ENC_SLOTS };
 
 typedef struct {
     const void *dir;          // the image's directory, copied to PSRAM

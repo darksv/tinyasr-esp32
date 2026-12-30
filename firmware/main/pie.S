@@ -365,3 +365,63 @@ pie_map_row:
     .endr
     retw
     .size pie_map_row, . - pie_map_row
+
+// void pie_gate(int16_t *a, const int8_t *g, int t, int16_t *lo, int16_t *hi): see k_gate
+    .align 4
+    .global pie_gate
+    .type pie_gate, @function
+pie_gate:
+    entry a1, 32
+    ssai 7
+    mov a8, a2
+    ee.zero.q q4
+    ee.zero.q q5
+    ee.zero.q q6
+    ee.zero.q q7
+    loopnez a4, .Lgate_end
+    ee.vld.128.ip q2, a3, 16
+    ee.zero.q q3
+    ee.vld.128.ip q0, a2, 16
+    ee.vzip.8 q2, q3
+    ee.vld.128.ip q1, a2, 16
+    ee.vmul.s16 q0, q0, q2
+    ee.vmul.s16 q1, q1, q3
+    ee.vst.128.ip q0, a8, 16
+    ee.vst.128.ip q1, a8, 16
+    ee.vmin.s16 q4, q4, q0
+    ee.vmin.s16 q5, q5, q1
+    ee.vmax.s16 q6, q6, q0
+    ee.vmax.s16 q7, q7, q1
+.Lgate_end:
+    ee.vst.128.ip q4, a5, 16
+    ee.vst.128.ip q5, a5, 16
+    ee.vst.128.ip q6, a6, 16
+    ee.vst.128.ip q7, a6, 16
+    retw
+    .size pie_gate, . - pie_gate
+
+// void pie_columns8(const int16_t *a, const int16_t *mul, int sar, int t, int8_t *q, int step): see k_columns8
+    .align 4
+    .global pie_columns8
+    .type pie_columns8, @function
+pie_columns8:
+    entry a1, 32
+    wsr.sar a4
+    ee.vld.128.ip q4, a3, 16
+    ee.vld.128.ip q5, a3, 16
+    movi a8, 128
+    s16i a8, a1, 0
+    mov a9, a1
+    ee.vldbc.16 q6, a9
+    loopnez a5, .Lcolumns_end
+    ee.vld.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a2, 16
+    ee.vmul.s16 q0, q0, q4
+    ee.vmul.s16 q1, q1, q5
+    ee.vadds.s16 q0, q0, q6
+    ee.vadds.s16 q1, q1, q6
+    ee.vunzip.8 q0, q1
+    ee.vst.128.xp q1, a6, a7
+.Lcolumns_end:
+    retw
+    .size pie_columns8, . - pie_columns8
