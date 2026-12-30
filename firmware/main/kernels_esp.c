@@ -29,6 +29,26 @@ IRAM_ATTR void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int t
     pie_depthwise(x, w, acc, taps, stride);
     lanes(acc, out);
 }
+void pie_patch7(const int8_t *x, const int8_t *w, void *acc, int stride, int skip);
+IRAM_ATTR void k_patch7(const int8_t *x, const int8_t *w, int32_t *out, int stride, int row) {
+    uint32_t acc[16] __attribute__((aligned(16)));
+    pie_patch7(x, w, acc, stride, row - 7 * stride);
+    lanes(acc, out);
+}
+void pie_minmax16(const int16_t *x, int16_t *out, int n8);
+void pie_round8(const int16_t *x, int8_t *q, const int16_t *consts, int n16, int sar);
+IRAM_ATTR float k_round8(const int16_t *x, int8_t *q, int n) {
+    int16_t e[16] __attribute__((aligned(16)));
+    int m = 1;
+    pie_minmax16(x, e, n / 8);
+    for (int i = 0; i < 8; i++) { if (e[i] > m) m = e[i]; if (-e[i + 8] > m) m = -e[i + 8]; }
+    // the largest shift with a multiplier of 15 bits
+    int sar = 31 - __builtin_clz(m);
+    if (((32512u << sar) / m) > 32767) sar--;
+    int16_t c[2] = {(int16_t)((32512u << sar) / m), 128};
+    pie_round8(x, q, c, n / 16, sar);
+    return 256.0f * (1 << sar) / c[0];
+}
 void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups) {
     static const int8_t consts[4] = {8, 0x0f, (int8_t)0xf0, (int8_t)0x80};
     pie_unpack_panel(src, dst, f, groups, consts);

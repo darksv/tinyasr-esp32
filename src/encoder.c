@@ -4,6 +4,23 @@
 #include <string.h>
 #include "kernels.h"
 
+#ifdef ENCODER_TIMES
+#include "esp_timer.h"
+// where the time goes: every parallel job, and the rest
+static struct { const char *name; int64_t us; int calls; } times[32];
+static void timed(const char *name, void (*f)(void *, int), void *arg) {
+    int i = 0;
+    int64_t t = esp_timer_get_time();
+    k_both(f, arg);
+    while (times[i].name && times[i].name != name) i++;
+    times[i].name = name; times[i].us += esp_timer_get_time() - t; times[i].calls++;
+}
+void encoder_times(void) {
+    for (int i = 0; i < 32 && times[i].name; i++) { printf("  %-14s %6.0f ms  %d calls\n", times[i].name, times[i].us / 1e3, times[i].calls); times[i].us = times[i].calls = 0; }
+}
+#define k_both(f, arg) timed(#f, f, arg)
+#endif
+
 #define FOR2(i, n, c) for (int i = (c) * (n) / 2; i < ((c) + 1) * (n) / 2; i++)
 #define ACC _Alignas(16) int32_t
 enum { F, LIN4, RAW4, LIN8, ROW8, BYTES };
@@ -21,8 +38,8 @@ static inline int fround(float x) {
 #endif
 }
 static inline int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
-static inline int8_t q8(float v) { return (int8_t)clamp(fround(v), -127, 127); }
-static inline int16_t q16(float v) { return (int16_t)clamp(fround(v), -32767, 32767); }
+static inline int8_t q8(float v) { return (int8_t)clamp(fround(v), -128, 127); }
+static inline int16_t q16(float v) { return (int16_t)clamp(fround(v), -32768, 32767); }
 static inline float maxf(float a, float b) { return a > b ? a : b; }
 
 // ---- memory: two stacks, released to a mark
@@ -120,22 +137,25 @@ static void panel(const lin_t *l, int p, int8_t *tile) {
     if (l->kind == LIN4) k_unpack(l->w + (size_t)p * l->k * 8, tile, l->f + p * l->k / 4, l->k / 64);
     else memcpy(tile, l->w + (size_t)p * l->k * 16, l->k * 16);
 }
-static inline void row16(const lin_t *l, int p, const int8_t *tile, const int8_t *a, float sa, float *v) {
+// v = (16 outputs) * m + b
+static inline void row16b(const lin_t *l, int p, const int8_t *tile, const int8_t *a, float sa, const float *b, float *v) {
     ACC o[16];
-    const float *s = l->s + p * 16, *b = l->b + p * 16;
+    const float *s = l->s + p * 16;
     k_panel(a, tile, o, (l->k + 31) / 32);
-    for (int i = 0; i < 16; i++) v[i] = o[i] * (sa * s[i]) + b[i];
+    for (int i = 0; i < 16; i++) v[i] = o[i] * s[i] * sa + b[i];
 }
+static inline void row16(const lin_t *l, int p, const int8_t *tile, const int8_t *a, float sa, float *v) { row16b(l, p, tile, a, sa, l->b + p * 16, v); }
 
 // ---- functions of tables
 static float swoosh_f(float v, int r) { return (v - (r ? 1.0f : 4.0f) > 20 ? v - (r ? 1.0f : 4.0f) : log1pf(expf(v - (r ? 1.0f : 4.0f)))) - 0.08f * v - (r ? 0.3132617f : 0.035f); }
-// swoosh(v) * 2048; a line outside of the table (-16 to 16)
-static inline int32_t swoosh_t(const int16_t *tab, float v) {
-    int i = fround(v * 128);
+// swoosh(v / 128) * 2048; a line outside of the table (-16 to 16)
+static inline int32_t swoosh_128(const int16_t *tab, float v) {
+    int i = fround(v);
     if ((unsigned)(i + 2048) < 4096) return tab[i + 2048];
     i = clamp(i, -65536, 65536);
     return i < 0 ? tab[0] - ((i + 2048) * 1311 >> 10) : tab[4095] + ((i - 2047) * 15073 >> 10);  // slopes -0.08 and 0.92
 }
+static inline int32_t swoosh_t(const int16_t *tab, float v) { return swoosh_128(tab, v * 128); }
 // swoosh(v) / scale as int8; mul = 1 / 2048 / scale
 static inline int8_t swoosh8(const int16_t *tab, float v, float mul) { return q8(swoosh_t(tab, v) * mul); }
 static inline float swoosh_mul(float scale) { return 1 / (2048 * scale); }
@@ -156,18 +176,20 @@ static void apply_job(void *arg, int c) {
     int8_t *tile = p->tile[c];
     float mul = p->h ? swoosh_mul(p->scale) : 0;
     const int16_t *tab = p->e->swoosh[p->r];
-    float v[16];
+    float v[16], b[16], m = p->x ? p->inv : p->h ? 128 : 1;
     FOR2(j, l->n / 16, c) {
         panel(l, j, tile);
+        for (int i = 0; i < 16; i++) b[i] = l->b[j * 16 + i] * m;
         for (int t = 0; t < p->t; t++) {
-            row16(l, j, tile, p->a + (size_t)t * l->k, p->sa ? p->sa[t] : p->sa1, v);
-            if (p->x) { int16_t *x = p->x + (size_t)t * l->n + j * 16; for (int i = 0; i < 16; i++) x[i] = (int16_t)clamp(x[i] + fround(v[i] * p->inv), -32767, 32767); }
-            else if (p->h) { int8_t *h = p->h + (size_t)t * p->hs + j * 16; for (int i = 0; i < 16; i++) h[i] = swoosh8(tab, v[i], mul); }
+            row16b(l, j, tile, p->a + (size_t)t * l->k, (p->sa ? p->sa[t] : p->sa1) * m, b, v);
+            if (p->x) { int16_t *x = p->x + (size_t)t * l->n + j * 16; for (int i = 0; i < 16; i++) x[i] = (int16_t)clamp(x[i] + fround(v[i]), -32768, 32767); }
+            else if (p->h) { int8_t *h = p->h + (size_t)t * p->hs + j * 16; for (int i = 0; i < 16; i++) h[i] = q8(swoosh_128(tab, v[i]) * mul); }
             else if (p->y) { float *y = p->y + (size_t)t * p->ys + j * 16; for (int i = 0; i < 16; i++) y[i] = v[i]; }
             else for (int i = 0; i < 16; i++) p->top[c] = maxf(p->top[c], fabsf(swoosh_f(v[i], p->r)));
         }
     }
 }
+static void add_job(void *arg, int c) { apply_job(arg, c); }
 static float scale_of(encoder_t *e, int i) { return maxf(e->calib[i], 1e-6f) / 127; }
 static void raise_to(encoder_t *e, int i, float v) { if (v > e->calib[i]) e->calib[i] = v; }
 static void tiles(encoder_t *e, int8_t **t, size_t n) { for (int c = 0; c < 2; c++) t[c] = fast(e, n); }
@@ -188,18 +210,14 @@ typedef struct {
 static void rows8_job(void *arg, int c) {
     layer_t *L = arg;
     FOR2(i, L->t, c) {
-        const int16_t *x = L->x + (size_t)i * L->d; int8_t *a = L->a + (size_t)i * L->d; int m = 1;
-        for (int j = 0; j < L->d; j++) { int v = x[j] < 0 ? -x[j] : x[j]; m = v > m ? v : m; }
-        int32_t mul = (127 << 22) / m;
-        for (int j = 0; j < L->d; j++) a[j] = (int8_t)((x[j] * mul + (1 << 21)) >> 22);
-        L->sa[i] = m * L->sx / 127;
+        L->sa[i] = k_round8(L->x + (size_t)i * L->d, L->a + (size_t)i * L->d, L->d) * L->sx;
     }
 }
 static apply_t from_x(layer_t *L, const lin_t *l) { apply_t p = {.e = L->e, .l = l, .a = L->a, .sa = L->sa, .t = L->t, .tile = {L->tile[0], L->tile[1]}}; return p; }
 // x += l a, the rows of a with one scale
 static void add_out(layer_t *L, const lin_t *l, const int8_t *a, float sa, int t0, int t) {
     apply_t p = {.e = L->e, .l = l, .a = a, .sa1 = sa, .t = t, .tile = {L->tile[0], L->tile[1]}, .x = L->x + (size_t)t0 * L->d, .inv = 1 / L->sx};
-    k_both(apply_job, &p);
+    k_both(add_job, &p);
 }
 
 static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
@@ -207,7 +225,8 @@ static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
     mark_t m = mark(e);
     lin_t in = matrix(e, layer_entry(e, L->name, a)), out = matrix(e, layer_entry(e, L->name, b));
     tiles(e, L->tile, (out.k > in.k ? out.k : in.k) * 16);
-    int rb = 64;
+    // as many rows at a time as fit in fast memory: the weights are unpacked again for every block
+    int room = e->fast.at < e->fast.size ? (int)((e->fast.size - e->fast.at - 128) / out.k) : 0, rb = room < 64 ? 64 : room < L->t ? room : L->t;
     int8_t *h = fast(e, (size_t)rb * out.k);
     if (!in.n || !out.n || !L->tile[1] || !h) return 0;
     memset(h, 0, (size_t)rb * out.k);
@@ -556,25 +575,26 @@ static inline void split15(int v, int8_t *hi, int8_t *lo) { v = clamp(v, -16192,
 typedef struct { encoder_t *e; const lin_t *l; const int8_t *x, *lo; float sx; int f, cin, st, sf, pf, to, fo; int8_t *y, *ylo; int ys, y0; float scale, top[2]; int8_t *tile[2]; } conv_t;
 static void conv_job(void *arg, int c) {  // y[i * ys + y0 + j * n] = swoosh_r(3 x 3 convolution)
     conv_t *p = arg;
-    _Alignas(16) int8_t col[320 + 32] = {0};
+    _Alignas(16) int8_t col[2][320] = {0};  // the low and the high parts
     ACC low[16];
+    int cin = p->cin;
     const int16_t *tab = p->e->swoosh[1];
     float mul = p->y ? 128 / (2048 * p->scale) : 0;
     float v[16];
-    FOR2(i, p->to, c) for (int q = 0; q < p->l->n / 16; q++) {
-        if (i == c * p->to / 2) panel(p->l, q, p->tile[c] + q * p->l->k * 16);
-        for (int j = 0; j < p->fo; j++) {
+    for (int q = 0; q < p->l->n / 16; q++) panel(p->l, q, p->tile[c] + q * p->l->k * 16);
+    FOR2(i, p->to, c) for (int j = 0; j < p->fo; j++) {
+        // 3 taps of a row are 3 * cin neighbours
+        int f0 = j * p->sf - p->pf, from = f0 < 0 ? 0 : f0, to = f0 + 3 > p->f ? p->f : f0 + 3;
+        for (int s = 0; s < 2; s++) for (int a = 0; a < 3; a++) {
+            const int8_t *x = (s ? p->x : p->lo) + ((size_t)(i * p->st + a) * p->f + from) * cin;
+            int8_t *o = col[s] + a * 3 * cin;
+            if (to - from == 3) memcpy(o, x, 3 * cin);
+            else { memset(o, 0, 3 * cin); memcpy(o + (from - f0) * cin, x, (to - from) * cin); }
+        }
+        for (int q = 0; q < p->l->n / 16; q++) {
             const int8_t *w = p->tile[c] + q * p->l->k * 16;
-            for (const int8_t *x = p->lo;; x = p->x) {
-                for (int a = 0; a < 3; a++) for (int b = 0; b < 3; b++) {
-                    int f = j * p->sf + b - p->pf; int8_t *o = col + (a * 3 + b) * p->cin;
-                    if (f >= 0 && f < p->f) memcpy(o, x + ((size_t)(i * p->st + a) * p->f + f) * p->cin, p->cin);
-                    else memset(o, 0, p->cin);
-                }
-                if (x == p->x) break;
-                k_panel(col, w, low, (p->l->k + 31) / 32);
-            }
-            row16(p->l, q, w, col, p->sx, v);
+            k_panel(col[0], w, low, (p->l->k + 31) / 32);
+            row16(p->l, q, w, col[1], p->sx, v);
             for (int k = 0; k < 16; k++) v[k] += low[k] * (p->sx / 128 * p->l->s[q * 16 + k]);
             int n = p->l->n == 16 ? 8 : 16;  // the first one has 8 channels
             if (p->y) { size_t at = (size_t)i * p->ys + p->y0 + j * (p->l->n == 16 ? 8 : p->l->n) + q * 16; for (int k = 0; k < n; k++) split15(fround(swoosh_t(tab, v[k]) * mul), p->y + at + k, p->ylo + at + k); }
@@ -599,7 +619,12 @@ typedef struct { encoder_t *e; const int8_t *x, *lo; float sx; int t; const lin_
 // n values as int8; returns their scale
 static float round8(const float *f, int8_t *q, int n) {
     float m = 1e-9f;
-    for (int i = 0; i < n; i++) m = maxf(m, fabsf(f[i]));
+    // the largest without its sign: floats compare as integers
+    const uint32_t *u = (const uint32_t *)f;
+    uint32_t top = 0;
+    for (int i = 0; i < n; i++) { uint32_t v = u[i] << 1; top = v > top ? v : top; }
+    top >>= 1;
+    m = maxf(m, *(const float *)&top);
     float r = 127 / m;
     for (int i = 0; i < n; i++) q[i] = (int8_t)fround(f[i] * r);
     return m / 127;
@@ -608,15 +633,14 @@ static void next_job(void *arg, int c) {  // ConvNeXt of a time row, as int8 wit
     next_t *p = arg;
     encoder_t *e = p->e;
     ACC o[16];
-    _Alignas(16) int8_t col[49 * 16 + 32], y[C + 32];
+    _Alignas(16) int8_t y[C + 32];
     int8_t *h = p->tmp[c];
     const int16_t *tab = e->swoosh[0];
     float v[384], *f = (float *)(h + 512);
     FOR2(i, p->t, c) {
         for (int j = 0; j < FW; j++) {
             for (int q = 0; q < C / 16; q++) {
-                for (int a = 0; a < 7; a++) for (int b = 0; b < 7; b++) memcpy(col + (a * 7 + b) * 16, p->x + ((size_t)(i + a) * FP + j + b) * C + q * 16, 16);
-                k_depthwise(col, p->wd + q * 49 * 16, o, 49, 16);
+                k_patch7(p->x + ((size_t)i * FP + j) * C + q * 16, p->wd + q * 49 * 16, o, C, FP * C);
                 for (int k = 0; k < 16; k++) v[q * 16 + k] = o[k] * (p->sx * p->dw->s[q * 16 + k]) + p->dw->b[q * 16 + k];
             }
             float s = round8(v, y, C);

@@ -27,6 +27,8 @@ void app_main(void) {
         double s = (esp_timer_get_time() - t0) / 1e6, sig = 0, dif = 0;
         for (int i = 0; i < got * 512; i++) { sig += want[i] * want[i]; dif += (want[i] - out[i]) * (want[i] - out[i]); }
         printf("%d of %d frames, %.2f s for %.2f s of audio (%.2f), difference from the PC: %.1f dB below the signal\n", got, n, s, t / 100.0, s * 100 / t, 10 * log10(sig / (dif + 1e-9)));
+        void encoder_times(void);
+        encoder_times();
         printf("memory: internal %u KB wanted, PSRAM %u KB\n", (unsigned)(enc.fast.peak >> 10), (unsigned)(enc.slow.peak >> 10));
     }
 }

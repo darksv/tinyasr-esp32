@@ -142,3 +142,74 @@ pie_add16:
 .Ladd_end:
     retw
     .size pie_add16, . - pie_add16
+
+// void pie_patch7(const int8_t *x, const int8_t *w, void *acc, int stride, int skip)
+// 16 channels: sum over 7 x 7 taps; after each 7, x moves on by skip.
+    .align 4
+    .global pie_patch7
+    .type pie_patch7, @function
+pie_patch7:
+    entry a1, 32
+    ee.zero.qacc
+    movi a8, 7
+    movi a9, 7
+.Lpatch_row:
+    ee.vld.128.xp q0, a2, a5
+    ee.vld.128.ip q1, a3, 16
+    loopnez a9, .Lpatch_end
+    ee.vmulas.s8.qacc.ld.xp q0, a2, a5, q0, q1
+    ee.vld.128.ip q1, a3, 16
+.Lpatch_end:
+    sub a2, a2, a5
+    addi a3, a3, -16
+    add a2, a2, a6
+    addi a8, a8, -1
+    bnez a8, .Lpatch_row
+    ee.st.qacc_l.l.128.ip a4, 16
+    ee.st.qacc_l.h.32.ip a4, 16
+    ee.st.qacc_h.l.128.ip a4, 16
+    ee.st.qacc_h.h.32.ip a4, 4
+    retw
+    .size pie_patch7, . - pie_patch7
+
+// void pie_minmax16(const int16_t *x, int16_t *out, int n8): the largest (8 lanes) and smallest (8 lanes) values.
+    .align 4
+    .global pie_minmax16
+    .type pie_minmax16, @function
+pie_minmax16:
+    entry a1, 32
+    ee.zero.q q1
+    ee.zero.q q2
+    ee.vld.128.ip q0, a2, 16
+    loopnez a4, .Lminmax_end
+    ee.vmax.s16 q1, q1, q0
+    ee.vmin.s16.ld.incp q0, a2, q2, q2, q0
+.Lminmax_end:
+    ee.vst.128.ip q1, a3, 16
+    ee.vst.128.ip q2, a3, 16
+    retw
+    .size pie_minmax16, . - pie_minmax16
+
+// void pie_round8(const int16_t *x, int8_t *q, const int16_t *consts, int n16, int sar)
+// q = (((x * consts[0]) >> sar) + consts[1]) >> 8, 16 at a time.
+    .align 4
+    .global pie_round8
+    .type pie_round8, @function
+pie_round8:
+    entry a1, 32
+    wsr.sar a6
+    ee.vldbc.16 q6, a4
+    addi a4, a4, 2
+    ee.vldbc.16 q7, a4
+    loopnez a5, .Lround_end
+    ee.vld.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a2, 16
+    ee.vmul.s16 q0, q0, q6
+    ee.vmul.s16 q1, q1, q6
+    ee.vadds.s16 q0, q0, q7
+    ee.vadds.s16 q1, q1, q7
+    ee.vunzip.8 q0, q1
+    ee.vst.128.ip q1, a3, 16
+.Lround_end:
+    retw
+    .size pie_round8, . - pie_round8

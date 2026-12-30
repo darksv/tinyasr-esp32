@@ -32,6 +32,19 @@ static void sums(const int8_t *a, const int8_t *w, int32_t *o, int n, int astrid
 }
 void k_panel(const int8_t *a, const int8_t *w, int32_t *out, int k32) { sums(a, w, out, k32 * 32, 0); }
 void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int taps, int stride) { sums(x, w, out, taps, stride); }
+void k_patch7(const int8_t *x, const int8_t *w, int32_t *out, int stride, int row) {
+    int8_t col[49 * 16];
+    for (int a = 0; a < 7; a++) for (int b = 0; b < 7; b++) memcpy(col + (a * 7 + b) * 16, x + a * row + b * stride, 16);
+    sums(col, w, out, 49, 16);
+}
+float k_round8(const int16_t *x, int8_t *q, int n) {
+    int m = 1, sar = 0;
+    for (int i = 0; i < n; i++) { int v = x[i] < 0 ? -x[i] : x[i]; m = v > m ? v : m; }
+    while (((int64_t)32512 << (sar + 1)) / m <= 32767) sar++;
+    int mul = (int)(((int64_t)32512 << sar) / m);
+    for (int i = 0; i < n; i++) q[i] = (int8_t)((((x[i] * mul) >> sar) + 128) >> 8);
+    return 256.0f * (1 << sar) / mul;
+}
 void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups) {
     for (int i = 0; i < groups * 1024; i++) {
         int c = ((i & 1 ? src[i / 2] >> 4 : src[i / 2] & 15) - 8) * 16;
