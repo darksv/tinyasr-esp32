@@ -511,37 +511,45 @@ static int layer(layer_t *L) {
 
 // ---- front end: 3 convolutions, ConvNeXt, projection. The images have 15 bits (x * 128 + lo): with 8, the weak
 // channels of the first convolution are lost and the encoder's input is only 13 dB above the error.
-typedef struct { encoder_t *e; const lin_t *l; const int8_t *x, *lo; float sx; int f, cin, st, sf, pf, to, fo; int8_t *y, *ylo; int ys, y0; float scale, top[2]; int8_t *tile[2]; k_out_t *o[2]; k_row_t rows[2]; int8_t *hi8, *lo8; float unit, smax; } conv_t;
+typedef struct { encoder_t *e; const lin_t *l; const int8_t *x, *lo; float sx; int f, cin, st, sf, pf, to, fo; int8_t *y, *ylo; int ys, y0; float scale, top[2]; int8_t *tile[2], *col[2]; k_out_t *o[2]; k_row_t rows[2]; int8_t *hi8, *lo8; float unit, smax; } conv_t;
 static void conv_job(void *arg, int c) {  // y[i * ys + y0 + j * n] = swoosh_r(3 x 3 convolution)
     conv_t *p = arg;
-    _Alignas(16) int8_t col[2][320] = {0};  // the low and the high parts
-    _Alignas(16) int16_t v[16];
-    int cin = p->cin, np = p->l->n / 16, n = p->l->n == 16 ? 8 : 16;  // the first one has 8 channels
+    int cin = p->cin, np = p->l->n / 16, n = p->l->n == 16 ? 8 : 16, k = p->l->k;  // the first one has 8 channels
     k_out_t *o = p->o[c];
+    // the 3 taps of all places of a row, the low and the high parts, and a panel's sums
+    int8_t *col[2] = {p->col[c], p->col[c] + (size_t)p->fo * k + 32};
+    int16_t *v = (int16_t *)(col[1] + (size_t)p->fo * k + 32);
+    memset(col[0], 0, 2 * ((size_t)p->fo * k + 32));
     if (p->y) for (int q = 0; q < np; q++) { out16(o + q, p->l, q, p->unit, p->smax); o[np + q] = o[q]; memset(o[np + q].b, 0, 32); }
-    for (int q = 0; q < np; q++) panel(p->l, q, p->tile[c] + q * p->l->k * 16, c);
-    FOR2(i, p->to, c) for (int j = 0; j < p->fo; j++) {
-        // 3 taps of a row are 3 * cin neighbours
-        int f0 = j * p->sf - p->pf, from = f0 < 0 ? 0 : f0, to = f0 + 3 > p->f ? p->f : f0 + 3;
+    for (int q = 0; q < np; q++) panel(p->l, q, p->tile[c] + q * k * 16, c);
+    FOR2(i, p->to, c) {
         for (int s = 0; s < 2; s++) for (int a = 0; a < 3; a++) {
-            const int8_t *x = (s ? p->x : p->lo) + ((size_t)(i * p->st + a) * p->f + from) * cin;
+            const int8_t *x = (s ? p->x : p->lo) + (size_t)(i * p->st + a) * p->f * cin;
             int8_t *to8 = col[s] + a * 3 * cin;
-            if (to - from == 3) memcpy(to8, x, 3 * cin);
-            else { memset(to8, 0, 3 * cin); memcpy(to8 + (from - f0) * cin, x, (to - from) * cin); }
+            for (int j = 0; j < p->fo; j++, to8 += k) {
+                // 3 taps of a row are 3 * cin neighbours
+                int f0 = j * p->sf - p->pf, from = f0 < 0 ? 0 : f0, to = f0 + 3 > p->f ? p->f : f0 + 3;
+                if (to - from != 3) { memset(to8, 0, 3 * cin); memcpy(to8 + (from - f0) * cin, x + from * cin, (to - from) * cin); }
+                else if (cin == 1) { to8[0] = x[f0]; to8[1] = x[f0 + 1]; to8[2] = x[f0 + 2]; }
+                else memcpy(to8, x + f0 * cin, 3 * cin);
+            }
         }
         for (int q = 0; q < np; q++) {
-            const int8_t *w = p->tile[c] + q * p->l->k * 16;
+            const int8_t *w = p->tile[c] + q * k * 16;
             if (p->y) {
-                size_t at = (size_t)i * p->ys + p->y0 + j * (np == 1 ? 8 : p->l->n) + q * 16;
-                int8_t *y = p->y + at, *lo = p->ylo + at;
-                memset(v, 0, sizeof v);
-                k_add_rows(col[0], w, p->l->k / 32, o + np + q, p->rows + 1, 0, 1, v, 0);
-                k_add_rows(col[1], w, p->l->k / 32, o + q, p->rows, 0, 1, v, 0);
-                for (int k = 0; k < n; k++) { int u = v[k] < -2048 ? -2048 : v[k] > 2047 ? 2047 : v[k]; y[k] = p->hi8[2048 + u]; lo[k] = p->lo8[2048 + u]; }
-            } else {
+                size_t at = (size_t)i * p->ys + p->y0 + q * 16;
+                memset(v, 0, (size_t)p->fo * 32);
+                k_add_rows(col[0], w, k / 32, o + np + q, p->rows + 1, 0, p->fo, v, 16);
+                k_add_rows(col[1], w, k / 32, o + q, p->rows, 0, p->fo, v, 16);
+                const int16_t *u = v;
+                for (int j = 0; j < p->fo; j++, u += 16, at += np == 1 ? 8 : p->l->n) {
+                    int8_t *y = p->y + at, *lo = p->ylo + at;
+                    for (int m = 0; m < n; m++) { int z = u[m] < -2048 ? -2048 : u[m] > 2047 ? 2047 : u[m]; y[m] = p->hi8[2048 + z]; lo[m] = p->lo8[2048 + z]; }
+                }
+            } else for (int j = 0; j < p->fo; j++) {
                 float f[16];
-                row16(p->l, q, w, col[1], p->sx, f);
-                for (int k = 0; k < n; k++) p->top[c] = maxf(p->top[c], fabsf(swoosh_f(f[k], 1)));
+                row16(p->l, q, w, col[1] + (size_t)j * k, p->sx, f);
+                for (int m = 0; m < n; m++) p->top[c] = maxf(p->top[c], fabsf(swoosh_f(f[m], 1)));
             }
         }
     }
@@ -549,7 +557,7 @@ static void conv_job(void *arg, int c) {  // y[i * ys + y0 + j * n] = swoosh_r(3
 static int conv(encoder_t *e, conv_t p, const char *name, int slot, int8_t *y, int8_t *ylo) {
     mark_t m = mark(e);
     lin_t l = matrix(e, find(e, name));
-    tiles(e, p.tile, l.n * l.k);
+    tiles(e, p.tile, l.n * l.k); tiles(e, p.col, 2 * ((size_t)p.fo * l.k + 32) + p.fo * 32);
     if (!l.n || !p.tile[1] || !y) return 0;
     p.e = e; p.l = &l;
     if (e->calibrate) { k_both(conv_job, &p); raise_to(e, slot, maxf(p.top[0], p.top[1])); }
