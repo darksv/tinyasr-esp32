@@ -7,6 +7,7 @@ int decoder_steps, decoder_passes;
 // A matrix of int8 with its weights in slow memory.
 static lin_t loaded(encoder_t *e, const char *name) {
     lin_t l = matrix(e, find(e, name));
+    if (l.kind != LIN8) return l;
     size_t n = (size_t)l.n * l.k;
     uint8_t *w = l.n ? slow(e, n) : NULL;
     const entry_t *t = find(e, name);
@@ -16,7 +17,7 @@ static lin_t loaded(encoder_t *e, const char *name) {
     if (!w) l.n = 0;
     return l;
 }
-typedef struct { encoder_t *e; int8_t *tile[2]; lin_t enc, dec, out, dur, ih, hh, proj; float *conv, *lang, gate, *g, *g2, *h, *c, *y, *o; int8_t *q; int prev, last; } dec_t;
+typedef struct { encoder_t *e; int8_t *tile[2]; lin_t enc, dec, out, dur, hh, proj; float *conv, *lang, *bias, gate, *g, *g2, *h, *c, *y, *o; int8_t *q; int prev, last; } dec_t;
 // y (t x ys) = l a
 static void apply(dec_t *d, const lin_t *l, const int8_t *a, const float *sa, int t, float *y, int ys) {
     apply_t p = {.e = d->e, .l = l, .a = a, .sa = sa, .t = t, .tile = {d->tile[0], d->tile[1]}, .y = y, .ys = ys};
@@ -30,8 +31,10 @@ static const int8_t *embedding(encoder_t *e, int id, float *s) {
 // The token joins the history: o, the decoder's part of the joiner
 static void step(dec_t *d, int id) {
     float s, s1, *y = d->y;
-    memcpy(d->q, embedding(d->e, id, &s), D);
-    apply(d, &d->ih, d->q, &s, 1, d->g, 4 * D);
+    const entry_t *in = find(d->e, "dec.in");  // the LSTM's input part, computed for every token when packing
+    halves(in->s + id * 2, &s, 1);
+    const int8_t *row = (const int8_t *)k_image(in->off + id * 4 * D, 4 * D);
+    for (int j = 0; j < 4 * D; j++) d->g[j] = row[j] * s + d->bias[j];
     // two tokens of context: groups of 4 channels
     memset(y, 0, D * 4);
     d->prev = d->last; d->last = id;
@@ -63,13 +66,13 @@ int decoder_run(encoder_t *e, const float *enc, int t, int16_t *ids, int16_t *fr
     const entry_t *vocabulary = find(e, "dec.emb");
     if (!d.o || !vocabulary) return -1;
     d.enc = loaded(e, "dec.enc"); d.dec = loaded(e, "dec.dec"); d.out = loaded(e, "dec.out"); d.dur = loaded(e, "dec.dur");
-    d.ih = loaded(e, "dec.ih"); d.hh = loaded(e, "dec.hh"); d.proj = loaded(e, "dec.proj");
-    d.conv = floats(e, find(e, "dec.conv")); d.lang = floats(e, find(e, "dec.lang"));
+    d.hh = loaded(e, "dec.hh"); d.proj = loaded(e, "dec.proj");
+    d.conv = floats(e, find(e, "dec.conv")); d.lang = floats(e, find(e, "dec.lang")); d.bias = floats(e, find(e, "dec.in.b"));
     const float *gate = floats(e, find(e, "dec.gate"));
     int nv = vocabulary->n, width = d.out.n;
     float *ep = slow(e, (size_t)t * D * 4), *logit = fast(e, (size_t)AHEAD * width * 4), dur[AHEAD * 16], sa[AHEAD];
     int8_t *a = fast(e, AHEAD * D);
-    if (!d.enc.n || !d.dec.n || !d.out.n || !d.dur.n || !d.ih.n || !d.hh.n || !d.proj.n || !d.conv || !d.lang || !gate || !ep || !logit || !a) return -1;
+    if (!d.enc.n || !d.dec.n || !d.out.n || !d.dur.n || !d.hh.n || !d.proj.n || !d.conv || !d.lang || !d.bias || !find(e, "dec.in") || !gate || !ep || !logit || !a) return -1;
     d.gate = *gate;
     for (int i = 0; i < t; i += AHEAD) {
         int n = t - i < AHEAD ? t - i : AHEAD;

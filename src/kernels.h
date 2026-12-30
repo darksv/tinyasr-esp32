@@ -28,8 +28,9 @@ void k_patch7(const int8_t *x, const int8_t *w, int32_t *out, int stride, int ro
 float k_round8(const int16_t *x, int8_t *q, int n);
 // groups of 64 steps of 16 int4 codes (offset by 8) to int8: (code * 16 * f[group * 16 + lane]) >> 7
 void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups);
-// words * 4 bytes of two int4 codes; tab[next 12 bits] = byte | bits used << 8
-void k_huffman(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words);
+// words * 4 bytes of two int4 codes; tab[next 12 bits] = byte | bits used << 8. Goes on from s, at first {in + 2, in[0], in[1], 0}
+typedef struct { const uint32_t *in; uint32_t lo, hi, used; } k_huff_t;
+void k_huffman(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words);
 // len bytes of the model image from off. Good until a call for a place more than 1 MB away (on the board the image is
 // seen through a window that moves). One core at a time.
 const uint8_t *k_image(uint32_t off, uint32_t len);

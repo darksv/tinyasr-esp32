@@ -65,16 +65,16 @@ void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups) {
         dst[i] = (int8_t)((c * f[i / 1024 * 16 + (i & 15)]) >> 7);
     }
 }
-void k_huffman(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words) {
-    uint64_t acc = in[0] | (uint64_t)in[1] << 32;
-    int n = 0;
-    in += 2;
+void k_huffman(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words) {
+    uint64_t acc = s->lo | (uint64_t)s->hi << 32;
+    int n = (int)s->used;
     for (int i = 0; i < words * 4; i++) {
         uint16_t e = tab[(acc >> n) & 4095];
         *out++ = (uint8_t)e;
         n += e >> 8;
-        if (n >= 32) { acc = acc >> 32 | (uint64_t)*in++ << 32; n -= 32; }
+        if (n >= 32) { acc = acc >> 32 | (uint64_t)*s->in++ << 32; n -= 32; }
     }
+    s->lo = (uint32_t)acc; s->hi = (uint32_t)(acc >> 32); s->used = (uint32_t)n;
 }
 const uint8_t *k_image_base;
 const uint8_t *k_image(uint32_t off, uint32_t len) { (void)len; return k_image_base + off; }

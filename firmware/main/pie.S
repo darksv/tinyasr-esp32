@@ -94,17 +94,18 @@ pie_depthwise:
     retw
     .size pie_depthwise, . - pie_depthwise
 
-// void huff_decode(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words)
+// void huff_decode(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words)
 // words * 4 bytes, two int4 codes each. tab[next 12 bits] = byte | bits used << 8 (codes of up to 6 bits, LSB first).
     .align 4
     .global huff_decode
     .type huff_decode, @function
 huff_decode:
     entry a1, 32
-    l32i a8, a2, 0
-    l32i a9, a2, 4
-    addi a2, a2, 8
-    movi a10, 0
+    mov a6, a2
+    l32i a8, a6, 4
+    l32i a9, a6, 8
+    l32i a10, a6, 12
+    l32i a2, a6, 0
     loopnez a5, .Lhuff_end
     .irp i, 0, 1, 2, 3
     ssr a10
@@ -124,6 +125,10 @@ huff_decode:
     .endr
     addi a3, a3, 4
 .Lhuff_end:
+    s32i a2, a6, 0
+    s32i a8, a6, 4
+    s32i a9, a6, 8
+    s32i a10, a6, 12
     retw
     .size huff_decode, . - huff_decode
 

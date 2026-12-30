@@ -47,7 +47,13 @@ static void add_out(layer_t *L, const lin_t *l, const int8_t *a, float sa, int t
 static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
     encoder_t *e = L->e;
     mark_t m = mark(e);
-    lin_t in = matrix(e, layer_entry(e, L->name, a)), out = matrix(e, layer_entry(e, L->name, b));
+    const entry_t *ea = layer_entry(e, L->name, a), *eb = layer_entry(e, L->name, b);
+    if (!ea || !eb) return 0;
+    near_(ea);
+    // all rows at once if the hidden values fit in fast memory; else the codes are kept in slow memory, for every block
+    size_t rest = 2 * 8192 + 4 * 4 * 512 + 4096 + (size_t)L->t * 8 + ((size_t)ea->n + eb->n) * 8 + ((size_t)ea->n * ea->k + (size_t)eb->n * eb->k) / 64 + 2 * 16 * (eb->k > ea->k ? eb->k : ea->k) + 1024;
+    int once = e->fast.at + rest + (size_t)L->t * eb->k <= e->fast.size;
+    lin_t in = open_matrix(e, ea, once), out = open_matrix(e, eb, once);
     tiles(e, L->tile, (out.k > in.k ? out.k : in.k) * 16);
     // swoosh in the scale of h, for values in steps of 1 / unit
     float scale = scale_of(e, slot), smax = largest_scale(&in), unit = 128;
@@ -80,9 +86,10 @@ static void keys_job(void *arg, int c) {
     layer_t *L = arg;
     int8_t *t0 = L->tile[c], *t1 = t0 + L->d * 16;
     float v[32];
+    rewind_(&L->in, c); rewind_(&L->pos, c);
     FOR2(hh, L->h, c) for (int key = 0; key < 2; key++) {
         int p = (key * L->h + hh) * 2;
-        panel(&L->in, p, t0); panel(&L->in, p + 1, t1);
+        panel(&L->in, p, t0, c); panel(&L->in, p + 1, t1, c);
         for (int i = 0; i < L->t; i++) {
             const int8_t *a = L->a + (size_t)i * L->d; float m = 1e-9f;
             row16(&L->in, p, t0, a, L->sa[i], v); row16(&L->in, p + 1, t1, a, L->sa[i], v + 16);
@@ -93,9 +100,9 @@ static void keys_job(void *arg, int c) {
         }
     }
     FOR2(p, L->h / 4, c) {
-        panel(&L->in, L->h * 4 + p, t0);
+        panel(&L->in, L->h * 4 + p, t0, c);
         for (int i = 0; i < L->t; i++) row16(&L->in, L->h * 4 + p, t0, L->a + (size_t)i * L->d, L->sa[i], L->pq + i * L->h * 4 + p * 16);
-        panel(&L->pos, p, t0);
+        panel(&L->pos, p, t0, c);
         for (int n = 0; n < L->np; n++) { row16(&L->pos, p, t0, L->pe + n * 64, 1.0f / 127, v); for (int j = 0; j < 16; j++) L->pt[(size_t)(p * 16 + j) * L->np + n] = v[j]; }
     }
 }
@@ -128,7 +135,8 @@ static int attention(layer_t *L) {
     int t = L->t, h = L->h;
     L->w = slow(e, (size_t)h * t * L->tp); L->ws = slow(e, h * t * 4);
     mark_t m = mark(e);
-    L->in = matrix(e, layer_entry(e, L->name, "att")); L->pos = matrix(e, layer_entry(e, L->name, "pos"));
+    near_(layer_entry(e, L->name, "att"));
+    L->in = direct(e, layer_entry(e, L->name, "att")); L->pos = direct(e, layer_entry(e, L->name, "pos"));
     L->q = fast(e, h * t * 32); L->key = fast(e, h * L->tp * 32); L->sq = fast(e, h * t * 4); L->sk = fast(e, h * L->tp * 4);
     L->pt = fast(e, (size_t)h * 4 * L->np * 4); L->pq = slow(e, h * t * 16);
     mark_t m2 = mark(e);
@@ -160,8 +168,9 @@ static void values_job(void *arg, int c) {
     float s[16], *f = L->buf[c], inv = 1 / L->scale;
     int8_t *v = L->v + c * L->tp * 16;
     int t = L->t, tw = L->part;
+    rewind_(&L->in, c);
     FOR2(hh, L->h, c) {
-        panel(&L->in, hh, L->tile[c]);
+        panel(&L->in, hh, L->tile[c], c);
         for (int i = 0; i < t; i++) row16(&L->in, hh, L->tile[c], L->a + (size_t)i * L->d, L->sa[i], f + i * 16);
         columns8(f, v, t, L->tp, s);
         for (int i = 0; i < t; i++) {
@@ -179,15 +188,16 @@ static void nonlin_job(void *arg, int c) {
     float s[16], a[16], b[16], *f = L->buf[c], inv = 1 / L->scale;
     int8_t *v = L->v + c * L->tp * 16, *t0 = L->tile[c], *t1 = t0 + L->d * 16;
     int t = L->t, np = L->in.n / 48;
+    rewind_(&L->in, c);
     FOR2(p, np, c) {
-        panel(&L->in, p, t0); panel(&L->in, p + np, t1);
+        panel(&L->in, p, t0, c); panel(&L->in, p + np, t1, c);
         for (int i = 0; i < t; i++) {
             const int8_t *x = L->a + (size_t)i * L->d;
             row16(&L->in, p, t0, x, L->sa[i], a); row16(&L->in, p + np, t1, x, L->sa[i], b);
             for (int j = 0; j < 16; j++) f[i * 16 + j] = b[j] * tanh_t(L->e, a[j]);
         }
         columns8(f, v, t, L->tp, s);
-        panel(&L->in, p + 2 * np, t0);
+        panel(&L->in, p + 2 * np, t0, c);
         for (int i = 0; i < t; i++) {
             k_panel(L->w + (size_t)i * L->tp, v, o, L->tp / 32);
             row16(&L->in, p + 2 * np, t0, L->a + (size_t)i * L->d, L->sa[i], a);
@@ -200,8 +210,9 @@ static void nonlin_job(void *arg, int c) {
 static int attend(layer_t *L, const char *a, const char *b, int slot, void (*job)(void *, int)) {
     encoder_t *e = L->e;
     mark_t m = mark(e);
-    L->in = matrix(e, layer_entry(e, L->name, a));
-    lin_t out = matrix(e, layer_entry(e, L->name, b));
+    near_(layer_entry(e, L->name, a));
+    L->in = direct(e, layer_entry(e, L->name, a));
+    lin_t out = direct(e, layer_entry(e, L->name, b));
     tiles(e, L->tile, (2 * L->d > out.k ? 2 * L->d : out.k) * 16);
     int8_t *y = fast(e, (size_t)L->t * out.k);
     mark_t m2 = mark(e);
@@ -227,10 +238,11 @@ static void gate_job(void *arg, int c) {
     int d = L->d, np = d / 16;
     int8_t *t0 = L->tile[c], *t1 = t0 + d * 16;
     float b[16], *f = L->buf[c];
+    rewind_(&L->in, c);
     FOR2(p, np, c) {
         float m[16];
         for (int j = 0; j < 16; j++) m[j] = 1e-9f;
-        panel(&L->in, p, t0); panel(&L->in, p + np, t1);
+        panel(&L->in, p, t0, c); panel(&L->in, p + np, t1, c);
         for (int i = 0; i < L->t; i++) {
             const int8_t *x = L->a + (size_t)i * d;
             float *a = f + i * 16;
@@ -281,18 +293,35 @@ static void kernel8(const float *w, int k, int8_t *q, float *s, float sg) {  // 
     for (int u = 0; u < k; u++) q[u * 16] = (int8_t)fround(w[u] * 127 / m);
     *s = m / 127 * sg / K_ONE;
 }
+typedef struct { layer_t *L; const entry_t *ec, *eh, *ee; const uint8_t *qc, *qh, *qe; } prepare_t;
+static void prepare_job(void *arg, int core) {
+    const prepare_t *p = arg;
+    layer_t *L = p->L;
+    int d = L->d, k = L->k, half = k / 2 + 1;
+    row4(p->ee, p->qe, core, d * k, L->edge + (size_t)core * d * k);
+    FOR2(c, d, core) {
+        float w[64], w2[64];
+        size_t at = (size_t)(c / 16) * k * 16 + c % 16;
+        row4(p->eh, p->qh, c, k, w); row4(p->ec, p->qc, c, half, w2);
+        kernel8(w, k, L->chunk + at, L->chs + c, L->gs[c]);
+        for (int u = 0; u < half; u++) w[u] += w2[u];
+        kernel8(w, k, L->dw + at, L->dws + c, L->gs[c]);
+        L->dwb[c] += L->chb[c];
+    }
+}
 static int convolution(layer_t *L, int n) {
     encoder_t *e = L->e;
     mark_t m = mark(e);
     char s[24];
-    int d = L->d, k = L->k, half = k / 2 + 1, slot = L->slot + (n == 1 ? CV1 : CV2);
+    int d = L->d, k = L->k, slot = L->slot + (n == 1 ? CV1 : CV2);
 #define NAME(x) (snprintf(s, sizeof s, "cv%d%s", n, x), layer_entry(e, L->name, s))
     L->g = fast(e, (size_t)(L->t + k) * d);
     L->gs = fast(e, d * 4);
     if (!L->gs || !L->g) return 0;
     memset(L->g, 0, (size_t)(L->t + k) * d);
     mark_t m2 = mark(e);
-    L->in = matrix(e, NAME("a"));
+    near_(NAME("a"));
+    L->in = direct(e, NAME("a"));
     tiles(e, L->tile, d * 32);
     for (int c = 0; c < 2; c++) L->buf[c] = fast(e, L->t * 64);
     if (!L->in.n || !L->tile[1] || !L->buf[1]) return 0;
@@ -309,21 +338,16 @@ static int convolution(layer_t *L, int n) {
     L->dwb = floats(e, bc); L->chb = floats(e, bh);
     const uint8_t *qc = codes(e, ec), *qh = codes(e, eh), *qe = codes(e, ee);
     if (!qe) return 0;
-    for (int r = 0; r < 2; r++) row4(ee, qe, r, d * k, L->edge + (size_t)r * d * k);
-    for (int c = 0; c < d; c++) {
-        float w[64], w2[64];
-        size_t at = (size_t)(c / 16) * k * 16 + c % 16;
-        row4(eh, qh, c, k, w); row4(ec, qc, c, half, w2);
-        kernel8(w, k, L->chunk + at, L->chs + c, L->gs[c]);
-        for (int u = 0; u < half; u++) w[u] += w2[u];
-        kernel8(w, k, L->dw + at, L->dws + c, L->gs[c]);
-        L->dwb[c] += L->chb[c];
-    }
+    // the image's window must not move under both cores
+    near_(ec);
+    prepare_t pr = {L, ec, eh, ee, qc, qh, qe};
+    k_both(prepare_job, &pr);
     if (e->calibrate) { L->y = NULL; L->top[0] = L->top[1] = 0; k_both(depthwise_job, L); raise_to(e, slot, maxf(L->top[0], L->top[1])); }
     L->y = y; L->scale = scale_of(e, slot);
     k_both(depthwise_job, L);
     release(e, m2);
-    lin_t out = matrix(e, NAME("b"));
+    near_(NAME("b"));
+    lin_t out = direct(e, NAME("b"));
     tiles(e, L->tile, d * 16);
     if (!out.n || !L->tile[1]) return 0;
     add_out(L, &out, y, L->scale, 0, L->t);
@@ -412,7 +436,7 @@ static void conv_job(void *arg, int c) {  // y[i * ys + y0 + j * n] = swoosh_r(3
     const int16_t *tab = p->e->swoosh[1];
     float mul = p->y ? 128 / (2048 * p->scale) : 0;
     float v[16];
-    for (int q = 0; q < p->l->n / 16; q++) panel(p->l, q, p->tile[c] + q * p->l->k * 16);
+    for (int q = 0; q < p->l->n / 16; q++) panel(p->l, q, p->tile[c] + q * p->l->k * 16, c);
     FOR2(i, p->to, c) for (int j = 0; j < p->fo; j++) {
         // 3 taps of a row are 3 * cin neighbours
         int f0 = j * p->sf - p->pf, from = f0 < 0 ? 0 : f0, to = f0 + 3 > p->f ? p->f : f0 + 3;
@@ -551,6 +575,26 @@ static void encode_positions(int8_t *pe, int t) {  // CompactRelPositionalEncodi
         memset(pe + 48, 0, 16);
     }
 }
+typedef struct { int16_t *x, *y; const float *w; int n, st, d, ds; } scale_t;
+static void down_job(void *arg, int c) {
+    const scale_t *p = arg;
+    int d = p->d;
+    FOR2(i, p->st, c) {
+        float v[512];
+        for (int q = 0; q < p->ds; q++) {
+            const int16_t *x = p->x + (size_t)(i * p->ds + q < p->n ? i * p->ds + q : p->n - 1) * d; float w = p->w[q];
+            if (q) for (int j = 0; j < d; j++) v[j] += w * x[j]; else for (int j = 0; j < d; j++) v[j] = w * x[j];
+        }
+        for (int j = 0; j < d; j++) p->y[(size_t)i * d + j] = q16(v[j]);
+    }
+}
+static void comb_job(void *arg, int c) {
+    const scale_t *p = arg;
+    FOR2(i, p->n, c) {
+        int16_t *x = p->x + (size_t)i * p->d; const int16_t *y = p->y + (size_t)(i / p->ds) * p->d;
+        for (int j = 0; j < p->d; j++) x[j] = q16(x[j] + (y[j] - x[j]) * p->w[j]);
+    }
+}
 int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
     const entry_t *ce = find(e, "config");
     float cfg[32];
@@ -578,11 +622,7 @@ int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
             snprintf(name, sizeof name, "%d.down", s);
             const float *w = floats(e, find(e, name));
             if (!y || !w) return 0;
-            for (int i = 0; i < st; i++) for (int j = 0; j < d; j++) {
-                float v = 0;
-                for (int q = 0; q < ds; q++) v += w[q] * x[(size_t)(i * ds + q < n ? i * ds + q : n - 1) * d + j];
-                y[(size_t)i * d + j] = q16(v);
-            }
+            k_both(down_job, &(scale_t){x, y, w, n, st, d, ds});
         }
         layer_t L = {.e = e, .t = st, .tp = (st + 31) & ~31, .d = d, .h = h, .k = k, .sx = sx, .x = y, .np = 2 * st - 1};
         int8_t *pe = slow(e, (size_t)L.np * 64);
@@ -598,7 +638,7 @@ int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
             snprintf(name, sizeof name, "%d.comb", s);
             const float *w = floats(e, find(e, name));
             if (!w) return 0;
-            for (int i = 0; i < n; i++) for (int j = 0; j < d; j++) { int o = x[(size_t)i * d + j]; x[(size_t)i * d + j] = q16(o + (y[(size_t)(i / ds) * d + j] - o) * w[j]); }
+            k_both(comb_job, &(scale_t){x, y, w, n, st, d, ds});
         }
         // the output: this stack's channels, over those of the earlier ones
         for (int i = 0; i < n; i++) memcpy(full + (size_t)i * total, x + (size_t)i * d, d * 2);
@@ -636,7 +676,7 @@ int encoder_crc(encoder_t *e, int i, uint32_t *hash, uint32_t *crc) {
     const entry_t *t = (const entry_t *)e->dir + i;
     if (i >= e->entries) return 0;
     *hash = 0;
-    if (t->kind != LIN4) return 1;
+    if (KIND(t) != LIN4) return 1;
     e->slow.at = e->fast.at = 0;
     const uint8_t *q = codes(e, t);
     uint32_t c = ~0u;

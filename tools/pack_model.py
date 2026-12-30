@@ -11,7 +11,7 @@ import struct, sys, zlib
 import numpy as np
 
 SRC, OUT = sys.argv[1], sys.argv[2]
-CALIB = next((a for a in sys.argv[3:] if not a.startswith('lang=')), None)
+CALIB = next((a for a in sys.argv[3:] if '=' not in a), None)
 LANG = next((a[5:] for a in sys.argv[3:] if a.startswith('lang=')), 'pl')
 
 
@@ -106,7 +106,7 @@ def floats(name, a, exact=False):
     entry(name, F, len(a), 4 if exact else 2, put(a.astype('<f4').tobytes() if exact else half(a)))
     sizes['floats'] = sizes.get('floats', 0)+len(blob)-s
 
-def lin4(name, q, sc, bias, split):
+def lin4(name, q, sc, bias, split, order=None):
     """q: n x k codes (k a multiple of 64), sc: n x k / 64."""
     global worst
     s0 = len(blob); q, sc = pad(q, 16, 64), pad(sc, 16, 1); n, k = q.shape; assert sc.shape == (n, k//64)
@@ -114,14 +114,16 @@ def lin4(name, q, sc, bias, split):
     f = np.rint(127*sc/smax[:, None]).astype(np.int8); out = smax*128/(127*16)
     w8 = ((q.astype(np.int32)*16)*np.repeat(f, 64, 1)) >> 7
     worst = max(worst, float((np.abs(w8*out[:, None]-q*np.repeat(sc, 64, 1)).max(1)/smax).max()))
-    sym = (panels(q)+8).reshape(-1).astype(np.uint8); l = lengths(np.bincount(sym, minlength=16)); code = codes(l)
-    cut = (n//16//2)*16*k if split else 0; a, b = stream(sym[:cut], l, code) if cut else b'', stream(sym[cut:], l, code)
+    # the panels in the order in which the two cores need them
+    first, second = order(n//16) if order else (list(range(n//32)), list(range(n//32, n//16))); assert sorted(first+second) == list(range(n//16))
+    sym = (panels(q)[first+second]+8).reshape(-1).astype(np.uint8); l = lengths(np.bincount(sym, minlength=16)); code = codes(l)
+    cut = len(first)*16*k if split else 0; a, b = stream(sym[:cut], l, code) if cut else b'', stream(sym[cut:], l, code)
     m = min(2000, len(sym[:cut] if cut else sym)); assert (decode(a if cut else b, m, l, code) == sym[:m]).all()
     crcs[fnv(name)] = zlib.crc32((sym[::2] | sym[1::2] << 4).tobytes())
     off = put(bytes(l[i] | l[i+1] << 4 for i in range(0, 16, 2))+a); off2 = put(b, 4)
     fo = put(f.reshape(-1, 16, k//64).transpose(0, 2, 1).tobytes(), 16)
     so = put(half(out)); bo = put(half(np.pad(bias, (0, n-len(bias))))) if bias is not None else 0
-    entry(name, LIN4 if split else RAW4, n, k, off, off2, fo, so, bo); sizes['int4'] = sizes.get('int4', 0)+len(blob)-s0
+    entry(name, LIN4 | len(first) << 8 if split else RAW4, n, k, off, off2, fo, so, bo); sizes['int4'] = sizes.get('int4', 0)+len(blob)-s0
 
 def raw4(name, q, sc):
     """Codes in their own order (rows of groups of 64), one f16 scale per group; read as floats."""
@@ -135,6 +137,14 @@ def lin8(name, q, sc, bias):
     sizes['int8 front end'] = sizes.get('int8 front end', 0)+len(blob)-s0
 
 
+# matrices of the decoder read again for every token: the time goes on reading them
+INT4 = next((a[5:].split(',') for a in sys.argv[3:] if a.startswith('int4=')), ['dec.hh', 'dec.proj', 'dec.dec', 'dec.out'])
+def ORDER(name, h):
+    """The panels each core reads, in its order (the loops of keys_job, nonlin_job and gate_job in encoder.c)."""
+    half = lambda n, c: range(c*n//2, (c+1)*n//2)
+    if name == 'att': return lambda n: [[(key*h+hh)*2+i for hh in half(h, c) for key in (0, 1) for i in (0, 1)]+[h*4+p for p in half(h//4, c)] for c in (0, 1)]
+    if name == 'nla': return lambda n: [[p+i*(n//3) for p in half(n//3, c) for i in (0, 1, 2)] for c in (0, 1)]
+    if name in ('cv1a', 'cv2a'): return lambda n: [[p+i*(n//2) for p in half(n//2, c) for i in (0, 1)] for c in (0, 1)]
 cfg, text, T, pieces = read_tzf(SRC)
 NL = [v for k, v in sorted(cfg.items()) if k.startswith('num_encoder_layers.')]; C = lambda k: [cfg[f'{k}.{s}'] for s in range(cfg['n_stacks'])]
 used = set()
@@ -180,7 +190,7 @@ for s in range(cfg['n_stacks']):
                     else:
                         m = sc[:, gs].max(1); s2[:, g] = m; q2[:, [cols[i] for i in src]] = np.clip(np.rint(x[:, src]/np.maximum(m, 1e-12)[:, None]), -8, 7)
                 q, sc = q2, s2
-            lin4(f'{o}.{name}', q, sc, B, True)
+            lin4(f'{o}.{name}', q, sc, B, True, ORDER(name, h))
         heads = [i//12*16+i % 12 for i in range(12*h)]
         lin('att', 'self_attn_weights.in_proj'); lin('pos', 'self_attn_weights.linear_pos', False)
         for i in (1, 2, 3): lin(f'ff{i}a', f'feed_forward{i}.in_proj'); lin(f'ff{i}b', f'feed_forward{i}.out_proj')
@@ -202,13 +212,26 @@ ids = [i for i in ids if not theirs & set(pieces[i])]
 def rows8(name, k, b=None, rows=None):
     d, q, s, bits = take(k); q = q[:, :d[1]]; s = s[:, 0]; assert bits == 8
     if rows: q, s = q[rows], s[rows]
+    if name in INT4:  # each group of 64 with the scale of the least error
+        x = pad((q*s[:, None]).astype(np.float32), 1, 64).reshape(len(q), -1, 64); top = np.maximum(abs(x).max(2, keepdims=True), 1e-9)
+        best = None
+        for r in np.linspace(.5, 1, 21):
+            g = top*r/7.5; c = np.clip(np.rint(x/g), -8, 7); e = ((c*g-x)**2).sum(2, keepdims=True)
+            if best is None: best = e, g, c
+            else: m = e < best[0]; best = np.where(m, e, best[0]), np.where(m, g, best[1]), np.where(m, c, best[2])
+        lin4(name, best[2].reshape(len(q), -1).astype(np.int8), best[1][:, :, 0], np.zeros(len(q), np.float32) if b is None else b, True)
+        print(name, f'int4 error {10*np.log10((x**2).sum()/best[0].sum()):.1f} dB below'); return
     lin8(name, q, s, b)
 rows8('dec.enc', 'joiner.encoder_proj.weight', bias('joiner.encoder_proj')); rows8('dec.dec', 'joiner.decoder_proj.weight', bias('joiner.decoder_proj'))
 rows8('dec.out', 'joiner.output_linear.weight', bias('joiner.output_linear')[ids], ids); rows8('dec.dur', 'joiner.duration_linear.weight', bias('joiner.duration_linear'))
-rows8('dec.ih', 'decoder.lstm.weight_ih_l0', take('decoder.lstm.bias_ih_l0')[1]+take('decoder.lstm.bias_hh_l0')[1]); rows8('dec.hh', 'decoder.lstm.weight_hh_l0')
+rows8('dec.hh', 'decoder.lstm.weight_hh_l0')
 rows8('dec.proj', 'decoder.lstm_proj.weight'); floats('dec.gate', take('decoder.lstm_gate_m.g')[1], True)
 _, q, s, _ = take('decoder.conv.weight'); floats('dec.conv', q[:, :8]*s); floats('dec.lang', table('lang_dec.weight', li, 512))
 _, q, s, _ = take('decoder.embedding.weight'); entry('dec.emb', ROW8, len(ids), 512, put(q[ids].tobytes(), 16), 0, 0, put(half(s[ids])))
+# the LSTM's input matrix times every token's embedding: a row to read instead of a matrix
+_, qi, si, _ = take('decoder.lstm.weight_ih_l0'); x = (q[ids].astype(np.float32)*s[ids]) @ (qi.astype(np.float32)*si).T
+sx = np.maximum(abs(x).max(1, keepdims=True), 1e-9)/127; entry('dec.in', ROW8, len(ids), x.shape[1], put(np.rint(x/sx).astype(np.int8).tobytes(), 16), 0, 0, put(half(sx)))
+floats('dec.in.b', take('decoder.lstm.bias_ih_l0')[1]+take('decoder.lstm.bias_hh_l0')[1])
 left = [k for k in T if k not in used]; assert not [k for k in left if not k.startswith(('encoder', 'lang_embed'))], left
 t = b''.join(bytes([len(pieces[i].encode())])+pieces[i].encode() for i in ids); entry('pieces', BYTES, len(ids), 1, put(t))
 sizes['decoder'] = len(blob)-enc_end
@@ -272,5 +295,6 @@ rows = b''.join(struct.pack('<9I', h, kind, n, k, o+head, o2+head if o2 else 0, 
 data = struct.pack('<4sIII', b'TZE1', len(entries), head+len(blob), 0)+rows; data += bytes(head-len(data))
 open(OUT, 'wb').write(data+blob)
 open(OUT+'.crc', 'wb').write(b''.join(struct.pack('<II', *e) for e in crcs.items()))
-tot = head+len(blob); print({k: f'{v/1e6:.2f} MB' for k, v in sizes.items()}, f'{len(ids)} tokens')
+tot = head+len(blob); assert tot <= 0x1E70000, f'{tot} bytes: more than the model partition'
+print({k: f'{v/1e6:.2f} MB' for k, v in sizes.items()}, f'{len(ids)} tokens')
 print(f'{tot:,} bytes; left of 32 MB of flash: {(32*1048576-tot)/1e6:.2f} MB; int4 to int8 error at most {worst:.3f} of an int4 step')

@@ -80,16 +80,16 @@ static float *floats(encoder_t *e, const entry_t *t) {
 }
 
 // ---- matrices
-typedef struct { int kind, n, k; const uint8_t *w; const int8_t *f; const float *s, *b; } lin_t;
-typedef struct { const uint32_t *in[2]; uint8_t *out[2]; int words[2]; uint16_t *tab; } huff_t;
+// w: the codes or int8 weights; or, without w, the codes are decoded as the panels are needed, one stream for each core
+typedef struct { const uint32_t *in[2]; k_huff_t s[2]; uint16_t *tab; } stream_t;
+typedef struct { int kind, n, k; const uint8_t *w; const int8_t *f; const float *s, *b; stream_t *in; } lin_t;
+typedef struct { stream_t *s; uint8_t *out[2]; int words[2]; } huff_t;
 
-static void huff_job(void *arg, int c) { huff_t *h = arg; if (h->words[c]) k_huffman(h->in[c], h->out[c], h->tab, h->words[c]); }
-static uint8_t *codes(encoder_t *e, const entry_t *t) {
-    size_t bytes = (size_t)t->n * t->k / 2, cut = t->kind == LIN4 ? (size_t)(t->n / 16 / 2) * 8 * t->k : 0;
-    uint8_t *out = slow(e, bytes);
-    mark_t m = mark(e);
-    uint16_t *tab = fast(e, 8192);
-    if (!out || !tab) return NULL;
+static void rewind_core(stream_t *s, int c) { const uint32_t *in = s->in[c]; s->s[c] = (k_huff_t){in + 2, in[0], in[1], 0}; }
+static void huff_job(void *arg, int c) { huff_t *h = arg; if (h->words[c]) { rewind_core(h->s, c); k_huffman(&h->s->s[c], h->out[c], h->s->tab, h->words[c]); } }
+static int stream(encoder_t *e, const entry_t *t, stream_t *s) {
+    uint16_t *tab = s->tab = fast(e, 8192);
+    if (!tab) return 0;
     const uint8_t *src = k_image(t->off, (t->f ? t->f : t->s) - t->off);
     int len[16], code = 0, first[16];
     for (int i = 0; i < 16; i++) len[i] = src[i / 2] >> (i & 1) * 4 & 15;
@@ -104,30 +104,55 @@ static uint8_t *codes(encoder_t *e, const entry_t *t) {
         int l = len[i] + len[j];
         for (int v = first[i] | first[j] << len[i]; v < 4096; v += 1 << l) tab[v] = (uint16_t)(i | j << 4 | l << 8);
     }
-    huff_t h = {{(const uint32_t *)(src + 8), (const uint32_t *)(t->off2 ? src + (t->off2 - t->off) : src + 8)}, {out, out + cut}, {(int)(cut / 4), (int)((bytes - cut) / 4)}, tab};
+    s->in[0] = (const uint32_t *)(src + 8);
+    s->in[1] = (const uint32_t *)(t->off2 ? src + (t->off2 - t->off) : src + 8);
+    return 1;
+}
+#define KIND(t) ((t)->kind & 255)
+// All the codes, in the order of the image.
+static uint8_t *codes(encoder_t *e, const entry_t *t) {
+    size_t bytes = (size_t)t->n * t->k / 2, cut = (size_t)(t->kind >> 8) * 8 * t->k;
+    uint8_t *out = slow(e, bytes);
+    mark_t m = mark(e);
+    stream_t s;
+    if (!out || !stream(e, t, &s)) return NULL;
+    huff_t h = {&s, {out, out + cut}, {(int)(cut / 4), (int)((bytes - cut) / 4)}};
     k_both(huff_job, &h);
     release(e, m);
     return out;
 }
-static lin_t matrix(encoder_t *e, const entry_t *t) {
+// direct: the panels will be read once or in whole passes, each core its own ones in the order of the image. Good while
+// the image's window stays (see near_).
+static lin_t open_matrix(encoder_t *e, const entry_t *t, int direct) {
     lin_t l = {0};
     if (!t) return l;
-    l.kind = t->kind; l.n = t->n; l.k = t->k;
+    l.kind = KIND(t); l.n = t->n; l.k = t->k;
     float *s = fast(e, t->n * 4), *b = fast(e, t->n * 4);
-    int8_t *f = t->kind == LIN4 ? fast(e, t->n * t->k / 64) : NULL;
-    l.w = f ? codes(e, t) : k_image(t->off, t->n * t->k);
-    if (!s || !b || !l.w || (!f && t->kind == LIN4)) { l.n = 0; return l; }
+    int8_t *f = l.kind == LIN4 ? fast(e, t->n * t->k / 64) : NULL;
+    if (!s || !b || (!f && l.kind == LIN4)) { l.n = 0; return l; }
     if (f) memcpy(f, k_image(t->f, t->n * t->k / 64), t->n * t->k / 64);
     halves(t->s, s, t->n);
     halves(t->b, b, t->n);
     for (int i = 0; i < l.n; i++) s[i] /= K_ONE;
     l.f = f; l.s = s; l.b = b;
+    if (!f) l.w = k_image(t->off, t->n * t->k);
+    else if (direct) { l.in = fast(e, sizeof *l.in); if (!l.in || !stream(e, t, l.in)) l.n = 0; }
+    else if (!(l.w = codes(e, t))) l.n = 0;
     return l;
 }
+static lin_t matrix(encoder_t *e, const entry_t *t) { return open_matrix(e, t, 0); }
+static lin_t direct(encoder_t *e, const entry_t *t) { return open_matrix(e, t, 1); }
+// The next megabyte of the image from t stays in reach of all that follows.
+static void near_(const entry_t *t) { if (t) k_image(t->off, 1 << 20); }
+// Before a pass over the panels, on each core.
+static void rewind_(const lin_t *l, int c) { if (l->in) rewind_core(l->in, c); }
 // The int8 weights of a panel of 16 outputs, in SRAM.
-static void panel(const lin_t *l, int p, int8_t *tile) {
-    if (l->kind == LIN4) k_unpack(l->w + (size_t)p * l->k * 8, tile, l->f + p * l->k / 4, l->k / 64);
-    else memcpy(tile, l->w + (size_t)p * l->k * 16, l->k * 16);
+static void panel(const lin_t *l, int p, int8_t *tile, int c) {
+    const uint8_t *w = l->w + (size_t)p * l->k * 8;
+    if (l->kind != LIN4) { memcpy(tile, l->w + (size_t)p * l->k * 16, l->k * 16); return; }
+    // the codes go to the second half of the tile: unpacking never overtakes itself
+    if (l->in) { uint8_t *q = (uint8_t *)tile + l->k * 8; k_huffman(&l->in->s[c], q, l->in->tab, l->k * 2); w = q; }
+    k_unpack(w, tile, l->f + p * l->k / 4, l->k / 64);
 }
 // v = (16 outputs) * m + b
 static inline void row16b(const lin_t *l, int p, const int8_t *tile, const int8_t *a, float sa, const float *b, float *v) {
@@ -170,8 +195,9 @@ static void apply_job(void *arg, int c) {
     float mul = p->h ? swoosh_mul(p->scale) : 0;
     const int16_t *tab = p->e->swoosh[p->r];
     float v[16], b[16], m = p->h ? 128 : 1;
+    rewind_(l, c);
     FOR2(j, l->n / 16, c) {
-        panel(l, j, tile);
+        panel(l, j, tile, c);
         for (int i = 0; i < 16; i++) b[i] = l->b[j * 16 + i] * m;
         for (int t = 0; t < p->t; t++) {
             row16b(l, j, tile, p->a + (size_t)t * l->k, (p->sa ? p->sa[t] : p->sa1) * m, b, v);
@@ -198,8 +224,9 @@ static float row_unit(float smax, float unit) { return smax * K_ONE * 16 * unit 
 static void add_job(void *arg, int c) {
     apply_t *p = arg;
     k_out_t o;
+    rewind_(p->l, c);
     FOR2(j, p->l->n / 16, c) {
-        panel(p->l, j, p->tile[c]);
+        panel(p->l, j, p->tile[c], c);
         out16(&o, p->l, j, p->unit, p->smax);
         k_add_rows(p->a, p->tile[c], p->l->k / 32, &o, p->rows, 0, p->t, p->x + j * 16, p->l->n);
     }
@@ -207,8 +234,9 @@ static void add_job(void *arg, int c) {
 static void map_job(void *arg, int c) {
     apply_t *p = arg;
     k_out_t o;
+    rewind_(p->l, c);
     FOR2(j, p->l->n / 16, c) {
-        panel(p->l, j, p->tile[c]);
+        panel(p->l, j, p->tile[c], c);
         out16(&o, p->l, j, p->unit, p->smax);
         k_map_rows(p->a, p->tile[c], p->l->k / 32, &o, p->rows, 1, p->t, p->h + j * 16, p->hs, p->mid);
     }

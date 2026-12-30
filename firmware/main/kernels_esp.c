@@ -9,7 +9,7 @@
 void pie_panel(const int8_t *a, const int8_t *w, void *acc, int k32);
 void pie_depthwise(const int8_t *x, const int8_t *w, void *acc, int taps, int stride);
 void pie_unpack_panel(const uint8_t *src, int8_t *dst, const int8_t *f, int groups, const int8_t *consts);
-void huff_decode(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words);
+void huff_decode(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words);
 
 // The 16 lanes of a stored QACC (20 bits each), times 4096.
 static inline __attribute__((always_inline)) void lanes(const uint32_t *w, int32_t *o) {
@@ -61,7 +61,7 @@ void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups) {
     static const int8_t consts[4] = {8, 0x0f, (int8_t)0xf0, (int8_t)0x80};
     pie_unpack_panel(src, dst, f, groups, consts);
 }
-void k_huffman(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words) { huff_decode(in, out, tab, words); }
+void k_huffman(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words) { huff_decode(s, out, tab, words); }
 
 const uint8_t *k_image(uint32_t off, uint32_t len) {
     enum { WINDOW = 2 << 20 };
