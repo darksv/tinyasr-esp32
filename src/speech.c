@@ -164,6 +164,12 @@ float vad_run(vad_t *v, const int16_t *x) {
 }
 
 // ---- pieces
+#ifdef ESP_PLATFORM
+#include "esp_timer.h"
+static float now(void) { return esp_timer_get_time() / 1e6f; }
+#else
+static float now(void) { return 0; }
+#endif
 const char *speech_init(speech_t *s, void *pf, size_t nf, void *ps, size_t ns, int chunks, int longest) {
     size_t own = SPEECH_BYTES(chunks, longest);
     if (ns < own + (1 << 20)) return "too little memory";
@@ -200,8 +206,8 @@ static int next_piece(speech_t *s, int finish, uint32_t *a, uint32_t *b) {
 #define SPEECH(i) (s->prob[(i) % s->chunks] & 1)
     uint32_t f = s->from;
     while (f < n && !SPEECH(f)) f++;
-    if (f == n) { if (n - s->from > SECONDS(0.3)) s->from = n - SECONDS(0.3); return 0; }
-    *a = f - s->from > SECONDS(0.3) ? f - SECONDS(0.3) : s->from;
+    if (f == n) { if (n - s->from > SECONDS(0.5)) s->from = n - SECONDS(0.5); return 0; }
+    *a = f - s->from > SECONDS(0.5) ? f - SECONDS(0.5) : s->from;
     uint32_t end = *a + s->longest, cut = 0;
     int quiet = 0;
     for (; f < n && f < end; f++) {
@@ -227,7 +233,9 @@ int speech_next(speech_t *s, int finish, char *text, int size) {
     s->from = b;
     s->seconds = n / 16000.0f; s->tokens = 0;
     fbank_run(&s->fbank, s->audio, n, TAIL, s->feats);
+    float t0 = now();
     int t = encoder_run(&s->enc, s->feats, fbank_rows(n + TAIL), s->out);
+    s->encoder = now() - t0;
     int16_t ids[256], frames[256];
     int k = t ? decoder_run(&s->enc, s->out, t, ids, frames, 256) : -1;
     if (k < 0) { snprintf(text, size, " [out of memory]"); return (int)strlen(text); }

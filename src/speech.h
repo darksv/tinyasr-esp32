@@ -35,7 +35,7 @@ typedef struct {
     uint32_t from;                                 // first chunk not yet transcribed
     int longest;                                   // chunks of a piece
     int16_t *audio; float *feats, *out;            // of a piece
-    float seconds; int tokens;                     // of the last piece
+    float seconds, encoder; int tokens;            // of the last piece; encoder: s it took (on the board)
 } speech_t;
 // mem: slow memory of SPEECH_BYTES(chunks, longest) + the encoder's
 #define SPEECH_BYTES(chunks, longest) ((size_t)(chunks) * (CHUNK * 2 + 1) + VAD_BYTES + SPEECH_PIECE(longest) + 1024)

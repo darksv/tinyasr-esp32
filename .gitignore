@@ -8,3 +8,6 @@ sdkconfig.old
 __pycache__/
 out/
 third_party/
+managed_components/
+dependencies.lock
+firmware/main/test.*

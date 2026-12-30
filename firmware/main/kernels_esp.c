@@ -85,7 +85,7 @@ static void worker(void *x) {
 void k_both(void (*f)(void *, int), void *arg) {
     if (!job.go) {
         job.go = xSemaphoreCreateBinary(); job.done = xSemaphoreCreateBinary();
-        xTaskCreatePinnedToCore(worker, "core1", 6144, NULL, 5, NULL, 1);
+        xTaskCreatePinnedToCore(worker, "core1", 9216, NULL, 5, NULL, 1);
     }
     job.f = f; job.arg = arg;
     xSemaphoreGive(job.go);
