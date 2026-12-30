@@ -4,7 +4,8 @@ Polish speech recognition with [tinyasr](https://github.com/dkaraush/tinyasr) (Z
 the Waveshare ESP32-S3-Touch-AMOLED-1.75C: 8 MB of octal PSRAM, 32 MB of quad flash, no SD card.
 
 State: live transcription runs on the board, from the microphone to the text sent to the screen, a piece of speech at a
-time. Nobody has checked yet what the screen shows, nor how accurate the text from the microphone is.
+time. Speech
+from loudspeakers, heard by the board's microphone, comes out as on the PC. A person's voice has not been measured yet.
 It computes for 1.1 to 1.2 s per second of speech, so under uninterrupted speech it falls behind; pauses let it catch up.
 40 s of audio are kept, what is older is lost.
 
@@ -41,6 +42,16 @@ The last one is the whole path of the board: its own features, VAD, pieces and d
 
 A recording `firmware/main/test.pcm` (s16le, 16 kHz, at most 30 s; not in Git) is heard before the microphone, at its
 speed. `-Times ON` prints the time of every job.
+
+When the text is wrong:
+
+    tools/run.ps1 -Play speech.wav       # plays it, saves what the recognizer heard as out/mic.pcm (or -Play none)
+    python tools/mic.py out/mic.pcm speech.pcm   # level, noise, frequency response
+    host/target/release/host live models/pl.bin 15 out/mic.pcm   # the PC's text for the same sound
+    tools/run.ps1 -Check ON              # vector kernels against C
+    tools/run.ps1 -States ON             # digests of every state; the same from the PC with STATES=1; tools/states.py
+
+With -Play the first 17.5 s come from one microphone and the rest from the other.
 
 ## Measured
 
@@ -83,6 +94,12 @@ int4 with reading the flash, flash through the cache 31.6 MB/s, PSRAM to SRAM 84
 
 - Looking up tensors by name in a directory in PSRAM cost 1 s per piece; the hashes are in internal RAM now.
 - The LSTM's input matrix is gone: its product with every token's embedding is a table in flash.
+
+- The board sees the image through a 2 MB window. A read at offset 0 (a matrix without a bias) moved it under an open
+  stream, and the attention of most layers used wrong weights; the text was still nearly right, only worse. The PC now
+  has the same window, so such an error shows there, too.
+- Both microphones are alike. Speech from the PC's loudspeakers lacks 20 dB above 1.5 kHz; whether that is the
+  loudspeakers or the board is open.
 
 ## Next
 

@@ -63,7 +63,11 @@ static const char *microphone(void) {
     es7210_codec_cfg_t es = {.ctrl_if = audio_codec_new_i2c_ctrl(&ctrl)};
     esp_codec_dev_cfg_t dev = {.dev_type = ESP_CODEC_DEV_TYPE_IN, .codec_if = es7210_codec_new(&es), .data_if = audio_codec_new_i2s_data(&data)};
     if (!dev.codec_if || !dev.data_if || !(mic = esp_codec_dev_new(&dev))) return "microphone ES7210";
+#ifdef RECORD
+    esp_codec_dev_sample_info_t fs = {.sample_rate = 16000, .channel = 2, .bits_per_sample = 16};
+#else
     esp_codec_dev_sample_info_t fs = {.sample_rate = 16000, .channel = 1, .bits_per_sample = 16};
+#endif
     TRY(esp_codec_dev_open(mic, &fs), "microphone");
     esp_codec_dev_set_in_gain(mic, 30.0f);
     return NULL;
@@ -72,7 +76,19 @@ const char *board_init(void) {
     const char *e = display();
     return e ? e : microphone();
 }
+#ifdef RECORD
+// the first half from one microphone, then the other one
+int board_microphone(int16_t *x, int n) {
+    static int16_t both[1024];
+    static int chunks;
+    if (!mic || esp_codec_dev_read(mic, both, n * 4) != ESP_OK) return 0;
+    for (int i = 0; i < n; i++) x[i] = both[2 * i + (chunks >= 548)];
+    chunks++;
+    return 1;
+}
+#else
 int board_microphone(int16_t *x, int n) { return mic && esp_codec_dev_read(mic, x, n * 2) == ESP_OK; }
+#endif
 void board_draw(int x0, int y0, int x1, int y1, const uint16_t *pixels) {
     if (panel && esp_lcd_panel_draw_bitmap(panel, x0, y0, x1, y1, pixels) == ESP_OK) xSemaphoreTake(sent, pdMS_TO_TICKS(200));
 }
