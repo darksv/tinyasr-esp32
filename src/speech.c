@@ -82,7 +82,8 @@ void fbank_run(const fbank_t *f, const int16_t *x, int n, int zeros, float *out)
 }
 
 // ---- Silero VAD v5 / v6: magnitudes of 4 windows of 256, 4 convolutions, an LSTM of 128
-struct vad { encoder_t *e; const fbank_t *f; lin_t c[4], ih, hh; float win[256], out[129], h[128], s[128], ctx[64]; };
+struct vad { encoder_t *e; const fbank_t *f; lin_t c[4], ih, hh; float win[256], out[129], h[128], s[128], ctx[64];
+    float x[VAD_BATCH * 6 * 129], y[VAD_BATCH * 512]; int8_t hi[VAD_BATCH * 4 * 448 + 64], lo[VAD_BATCH * 4 * 448 + 64]; };
 static int vad_matrix(encoder_t *e, arena_t *a, const char *name, lin_t *l) {
     const entry_t *t = find(e, name);
     if (!t) return 0;
@@ -109,58 +110,79 @@ vad_t *vad_new(encoder_t *e, void *mem, size_t n) {
     memcpy(v->out, k_image(find(e, "vad.out")->off, 129 * 4), 129 * 4);
     return v;
 }
-// y = l x with x (n values) in 15 bits
-static void wide(const lin_t *l, const float *x, int n, float *y) {
-    _Alignas(16) int8_t hi[448] = {0}, lo[448] = {0};
+// y = l x for `rows` rows of n values that begin at x + at[row], in 15 bits
+static void wide(vad_t *v, const lin_t *l, const float *x, const int *at, int rows, int n, float *y) {
+    int8_t *hi = (int8_t *)(((uintptr_t)v->hi + 15) & ~(uintptr_t)15), *lo = (int8_t *)(((uintptr_t)v->lo + 15) & ~(uintptr_t)15);
     ACC a[16], b[16];
-    float m = 1e-9f;
-    for (int i = 0; i < n; i++) m = maxf(m, fabsf(x[i]));
-    float r = 126.0f * 128 / m, sx = m / 126;
-    for (int i = 0; i < n; i++) split15(fround(x[i] * r), hi + i, lo + i);
+    _Alignas(16) int8_t tile[416 * 16 + 32];
+    float sx[VAD_BATCH * 4];
+    for (int r = 0; r < rows; r++) {
+        const float *f = x + at[r];
+        float m = 1e-9f;
+        for (int i = 0; i < n; i++) m = maxf(m, fabsf(f[i]));
+        float k = 126.0f * 128 / m;
+        sx[r] = m / 126;
+        int8_t *h = hi + r * l->k, *q = lo + r * l->k;
+        for (int i = 0; i < n; i++) split15(fround(f[i] * k), h + i, q + i);
+        memset(h + n, 0, l->k - n); memset(q + n, 0, l->k - n);
+    }
     for (int p = 0; p < l->n / 16; p++) {
-        const int8_t *w = (const int8_t *)l->w + (size_t)p * l->k * 16;
-        k_panel(hi, w, a, l->k / 32);
-        k_panel(lo, w, b, l->k / 32);
-        for (int i = 0; i < 16; i++) y[p * 16 + i] = (a[i] + b[i] * (1 / 128.0f)) * (l->s[p * 16 + i] * sx) + l->b[p * 16 + i];
+        memcpy(tile, l->w + (size_t)p * l->k * 16, l->k * 16);
+        for (int r = 0; r < rows; r++) {
+            k_panel(hi + r * l->k, tile, a, l->k / 32);
+            k_panel(lo + r * l->k, tile, b, l->k / 32);
+            float *o = y + r * l->n + p * 16;
+            for (int i = 0; i < 16; i++) o[i] = (a[i] + b[i] * (1 / 128.0f)) * (l->s[p * 16 + i] * sx[r]) + l->b[p * 16 + i];
+        }
     }
 }
-float vad_run(vad_t *v, const int16_t *x) {
-    float a[64 + CHUNK + 64], x1[6 * 129], y[4 * 128];
-    memcpy(a, v->ctx, sizeof v->ctx);
-    for (int i = 0; i < CHUNK; i++) a[64 + i] = x[i] * (1 / 32768.0f);
-    memcpy(v->ctx, a + CHUNK, sizeof v->ctx);
-    for (int i = 0; i < 64; i++) a[64 + CHUNK + i] = a[62 + CHUNK - i];
-    // a row of zeros before and after the rows of every image
-    memset(x1, 0, sizeof x1);
-    for (int t = 0; t < 4; t += 2) {  // two real windows as one complex
-        float re[256], im[256];
-        for (int i = 0; i < 256; i++) { re[i] = a[t * 128 + i] * v->win[i]; im[i] = a[(t + 1) * 128 + i] * v->win[i]; }
-        fft256(v->f, re, im);
-        for (int k = 0; k <= 128; k++) {
-            int n = (256 - k) & 255;
-            float ar = 0.5f * (re[k] + re[n]), ai = 0.5f * (im[k] - im[n]), br = 0.5f * (im[k] + im[n]), bi = 0.5f * (re[n] - re[k]);
-            x1[(t + 1) * 129 + k] = sqrtf(ar * ar + ai * ai);
-            x1[(t + 2) * 129 + k] = sqrtf(br * br + bi * bi);
+void vad_run(vad_t *v, const int16_t *x, float *prob) {
+    enum { B = VAD_BATCH };
+    float *x1 = v->x, *y = v->y;
+    int at[B * 4];
+    // every chunk of the batch: a row of zeros before and after the rows of its image
+    memset(x1, 0, sizeof v->x);
+    for (int c = 0; c < B; c++, x += CHUNK) {
+        float a[64 + CHUNK + 64], *o = x1 + c * 6 * 129;
+        memcpy(a, v->ctx, sizeof v->ctx);
+        for (int i = 0; i < CHUNK; i++) a[64 + i] = x[i] * (1 / 32768.0f);
+        memcpy(v->ctx, a + CHUNK, sizeof v->ctx);
+        for (int i = 0; i < 64; i++) a[64 + CHUNK + i] = a[62 + CHUNK - i];
+        for (int t = 0; t < 4; t += 2) {  // two real windows as one complex
+            float re[256], im[256];
+            for (int i = 0; i < 256; i++) { re[i] = a[t * 128 + i] * v->win[i]; im[i] = a[(t + 1) * 128 + i] * v->win[i]; }
+            fft256(v->f, re, im);
+            for (int k = 0; k <= 128; k++) {
+                int n = (256 - k) & 255;
+                float ar = 0.5f * (re[k] + re[n]), ai = 0.5f * (im[k] - im[n]), br = 0.5f * (im[k] + im[n]), bi = 0.5f * (re[n] - re[k]);
+                o[(t + 1) * 129 + k] = sqrtf(ar * ar + ai * ai);
+                o[(t + 2) * 129 + k] = sqrtf(br * br + bi * bi);
+            }
         }
     }
     int rows = 4, ch = 129;
-    for (int c = 0; c < 4; c++) {
-        int st = c == 1 || c == 2 ? 2 : 1, n = v->c[c].n, to = (rows - 1) / st + 1;
-        for (int t = 0; t < to; t++) wide(v->c + c, x1 + (size_t)t * st * ch, 3 * ch, y + t * n);
-        memset(x1, 0, sizeof x1);
-        for (int i = 0; i < to * n; i++) x1[n + i] = maxf(y[i], 0);
+    for (int l = 0; l < 4; l++) {
+        int st = l == 1 || l == 2 ? 2 : 1, n = v->c[l].n, to = (rows - 1) / st + 1;
+        for (int c = 0; c < B; c++) for (int t = 0; t < to; t++) at[c * to + t] = (c * (rows + 2) + t * st) * ch;
+        wide(v, v->c + l, x1, at, B * to, 3 * ch, y);
+        memset(x1, 0, (size_t)B * (to + 2) * n * 4);
+        for (int c = 0; c < B; c++) for (int i = 0; i < to * n; i++) x1[(c * (to + 2) + 1) * n + i] = maxf(y[c * to * n + i], 0);
         rows = to; ch = n;
     }
-    float g[512], g2[512], z = v->out[128];
-    wide(&v->ih, x1 + 128, 128, g);
-    wide(&v->hh, v->h, 128, g2);
-    for (int j = 0; j < 128; j++) {
-        for (int k = 0; k < 4; k++) g[k * 128 + j] += g2[k * 128 + j];
-        v->s[j] = sigmoid_t(v->e, g[128 + j]) * v->s[j] + sigmoid_t(v->e, g[j]) * tanh_t(v->e, g[256 + j]);
-        v->h[j] = sigmoid_t(v->e, g[384 + j]) * tanh_t(v->e, v->s[j]);
-        z += maxf(v->h[j], 0) * v->out[j];
+    for (int c = 0; c < B; c++) at[c] = (c * 3 + 1) * 128;
+    wide(v, &v->ih, x1, at, B, 128, y);
+    for (int c = 0; c < B; c++) {
+        float g2[512], *g = y + c * 512, z = v->out[128];
+        const int first = 0;
+        wide(v, &v->hh, v->h, &first, 1, 128, g2);
+        for (int j = 0; j < 128; j++) {
+            for (int k = 0; k < 4; k++) g[k * 128 + j] += g2[k * 128 + j];
+            v->s[j] = sigmoid_t(v->e, g[128 + j]) * v->s[j] + sigmoid_t(v->e, g[j]) * tanh_t(v->e, g[256 + j]);
+            v->h[j] = sigmoid_t(v->e, g[384 + j]) * tanh_t(v->e, v->s[j]);
+            z += maxf(v->h[j], 0) * v->out[j];
+        }
+        prob[c] = 1 / (1 + expf(-z));
     }
-    return 1 / (1 + expf(-z));
 }
 
 // ---- pieces
@@ -190,12 +212,18 @@ const char *speech_init(speech_t *s, void *pf, size_t nf, void *ps, size_t ns, i
     return NULL;
 }
 void speech_push(speech_t *s, const int16_t *x) {
+    // the VAD sees VAD_BATCH chunks at a time; the ring holds a whole number of batches
+    memcpy(s->ring + (size_t)((s->head + s->waiting) % s->chunks) * CHUNK, x, CHUNK * 2);
+    if (++s->waiting < VAD_BATCH) return;
     uint32_t i = s->head % s->chunks;
-    memcpy(s->ring + (size_t)i * CHUNK, x, CHUNK * 2);
-    float p = vad_run(s->vad, x);
-    s->speaking = p > 0.5f || (s->speaking && p > 0.35f);
-    s->prob[i] = (uint8_t)(((int)(p * 254) & ~1) | s->speaking);
-    s->head = s->head + 1;
+    float p[VAD_BATCH];
+    vad_run(s->vad, s->ring + (size_t)i * CHUNK, p);
+    for (int c = 0; c < VAD_BATCH; c++) {
+        s->speaking = p[c] > 0.5f || (s->speaking && p[c] > 0.35f);
+        s->prob[i + c] = (uint8_t)(((int)(p[c] * 254) & ~1) | s->speaking);
+    }
+    s->waiting = 0;
+    s->head = s->head + VAD_BATCH;
 }
 #define SECONDS(s) ((int)((s) * 16000 / CHUNK))
 // The next piece, from *a to *b. A piece ends in a pause; it is not worth starting for less than 4 s unless the pause is

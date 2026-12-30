@@ -64,7 +64,7 @@ void app_main(void) {
         static StaticTask_t tcb;
         size_t nf = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) - 1024, ns = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) - 65536;
         void *pf = heap_caps_aligned_alloc(64, nf, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), *ps = heap_caps_aligned_alloc(64, ns, MALLOC_CAP_SPIRAM);
-        err = pf && ps ? speech_init(&asr, pf, nf, ps, ns, 1250, 312) : "out of memory";
+        err = pf && ps ? speech_init(&asr, pf, nf, ps, ns, 1248, 312) : "out of memory";
         printf("recognizer: %s; internal %u KB (%u left), PSRAM %u KB of which %u for the models\n", err ? err : "ok", (unsigned)(nf >> 10), (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >> 10), (unsigned)(ns >> 10), (unsigned)(asr.enc.slow.size >> 10));
         if (!err) t = xTaskCreateStaticPinnedToCore(MIC_TASK, "mic", sizeof stack, NULL, 6, stack, &tcb, 0), (void)t;
     }

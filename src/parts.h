@@ -10,7 +10,7 @@
 #endif
 #ifdef ENCODER_TIMES
 void timed(const char *name, void (*f)(void *, int), void *arg);
-#define k_both(f, arg) timed(#f, f, arg)
+#define k_both(f, ...) timed(#f, f, __VA_ARGS__)
 #endif
 
 #define FOR2(i, n, c) for (int i = (c) * (n) / 2; i < ((c) + 1) * (n) / 2; i++)

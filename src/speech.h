@@ -21,17 +21,18 @@ int decoder_text(encoder_t *e, const int16_t *ids, int n, char *out, int size);
 // ---- voice activity
 typedef struct vad vad_t;
 vad_t *vad_new(encoder_t *e, void *mem, size_t n); // the weights are copied to mem (VAD_BYTES)
-enum { VAD_BYTES = 300 << 10 };
-float vad_run(vad_t *v, const int16_t *x);         // the probability of speech in the next CHUNK samples
+enum { VAD_BYTES = 384 << 10, VAD_BATCH = 8 };     // chunks at a time: most of the work is reading the weights
+void vad_run(vad_t *v, const int16_t *x, float *prob);  // the probability of speech in each of the next VAD_BATCH chunks
 
 // ---- pieces
 typedef struct {
     encoder_t enc;
     fbank_t fbank;
     vad_t *vad;
-    int16_t *ring; int chunks;                     // the last `chunks` chunks of audio
+    int16_t *ring; int chunks;                     // the last `chunks` chunks of audio (a multiple of VAD_BATCH)
     uint8_t *prob; int speaking;                   // of each: 0 to 254, + speech in the lowest bit
     volatile uint32_t head;                        // chunks received
+    int waiting;                                   // and those after them the VAD has not seen yet
     uint32_t from;                                 // first chunk not yet transcribed
     int longest;                                   // chunks of a piece
     int16_t *audio; float *feats, *out;            // of a piece
