@@ -3,7 +3,8 @@
 Polish speech recognition with [tinyasr](https://github.com/dkaraush/tinyasr) (Zipformer2 transducer, Apache-2.0) on
 the Waveshare ESP32-S3-Touch-AMOLED-1.75C: 8 MB of octal PSRAM, 32 MB of quad flash, no SD card.
 
-State: live transcription works on the board, from the microphone to the text on the screen, a piece of speech at a time.
+State: live transcription runs on the board, from the microphone to the text sent to the screen, a piece of speech at a
+time. Nobody has checked yet what the screen shows, nor how accurate the text from the microphone is.
 It computes for 1.1 to 1.2 s per second of speech, so under uninterrupted speech it falls behind; pauses let it catch up.
 40 s of audio are kept, what is older is lost.
 
