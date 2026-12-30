@@ -6,8 +6,8 @@ the Waveshare ESP32-S3-Touch-AMOLED-1.75C: 8 MB of octal PSRAM, 32 MB of quad fl
 State: live transcription runs on the board, from the microphone to the text sent to the screen, a piece of speech at a
 time. Speech
 from loudspeakers, heard by the board's microphone, comes out as on the PC. A person's voice has not been measured yet.
-It computes for 1.1 to 1.2 s per second of speech, so under uninterrupted speech it falls behind; pauses let it catch up.
-40 s of audio are kept, what is older is lost.
+It computes for 0.93 to 1.00 s per second of speech, so it just keeps up with uninterrupted speech: the text comes about
+6 s behind. 40 s of audio are kept, what is older is lost.
 
 | Path | |
 |---|---|
@@ -69,16 +69,17 @@ Encoder output: 11 to 12 dB above the difference from the original.
 Image 31.80 MB of the 31.92 MB of its partition. Memory for the models: 2.5 MB of PSRAM for a piece of 9 s, 4.5 MB for
 15 s, 199 KB of internal RAM (234 KB wanted).
 
-On the board, the test recording in real time with the VAD running beside:
+On the board, live from the microphone, with the VAD running beside:
 
 | piece | total | encoder | decoder |
 |---|---|---|---|
-| 8.96 s | 9.93 s | 8.51 s | 1.42 s |
-| 6.02 s | 7.01 s | 5.94 s | 1.07 s |
-| 10.02 s | 10.87 s | 9.37 s | 1.50 s |
-| 5.47 s | 6.56 s | 5.58 s | 0.98 s |
+| 4.35 s | 4.35 s | 3.66 s | 0.69 s |
+| 4.99 s | 4.87 s | 4.12 s | 0.75 s |
+| 5.66 s | 5.30 s | 4.51 s | 0.78 s |
+| 6.62 s | 6.28 s | 5.26 s | 1.02 s |
 
-About 2 s of that is reading the weights, whatever the length. The VAD takes 10% of a core.
+More than 1 s of that is reading the weights, whatever the length. 2.1 MB of PSRAM keep the decoder's weights and the
+kernels of the convolutions between pieces; a piece of more than about 9 s takes that place, and they are loaded again. The VAD takes 10% of a core.
 
 On the board (`bench/`, 240 MHz, both cores): kernel 6.4 GMAC/s, feed-forward block 2.76 GMAC/s, Huffman 36.6 MB/s of
 int4 with reading the flash, flash through the cache 31.6 MB/s, PSRAM to SRAM 84 MB/s.
@@ -101,9 +102,17 @@ int4 with reading the flash, flash through the cache 31.6 MB/s, PSRAM to SRAM 84
 - Both microphones are alike. Speech from the PC's loudspeakers lacks 20 dB above 1.5 kHz; whether that is the
   loudspeakers or the board is open.
 
+- Both cores reading the same bank of SRAM wait for each other: 805 cycles a row against 564 with the buffers of the
+  cores at opposite ends of the memory.
+- `ee.srcmb` shifts QACC itself, not only what it returns, and saturates the result.
+- The cache's automatic prefetch (4 lines) is worth 3%. The manual preload through the ROM functions ended in a cache
+  error ("Dcache preload parameter configuration error"); it is not used.
+- Flash at 120 MHz: the chip is a GD25Q256 (C8 4019), and it is not on ESP-IDF's list of chips with a high
+  performance mode. Not forced.
+
 ## Next
 
-1. Below 1 s per second of speech. Largest jobs for 9 s: feed-forward 2.2 s, attention and values 1.6 s, convolutions
-   and ConvNeXt of the front end 1.3 s, text decoder 1.4 s, Huffman into PSRAM 0.9 s.
+1. More room below 1 s per second of speech. For 5 s of speech: the matrices of all layers 1.4 s (most of it waits for
+   the flash), text decoder 0.75 s, convolutions and ConvNeXt of the front end 0.6 s.
 2. Word errors on real recordings and with the board's own microphones.
 3. Text sooner: the encoder needs the whole piece, so the delay is the piece plus its computation.

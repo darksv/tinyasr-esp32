@@ -35,7 +35,6 @@ static float run(read_t *r) {
 #include "../../src/parts.h"
 #undef k_both
 void huff_decode(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words);
-void huff_decode2(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words);
 typedef struct { stream_t *s; int mode, panels, k; int8_t *tile[2]; uint32_t sum[2]; const lin_t *l; } dec_t;
 static void dec_job(void *arg, int c) {
     dec_t *d = arg;
@@ -44,7 +43,7 @@ static void dec_job(void *arg, int c) {
     rewind_core(d->s, c);
     d->sum[c] = 0;
     for (int p = 0; p < d->panels; p++) {
-        (d->mode & 1 ? huff_decode2 : huff_decode)(&d->s->s[c], q, d->s->tab, d->k * 2);
+        huff_decode(&d->s->s[c], q, d->s->tab, d->k * 2);
         if (d->mode < 2) for (int i = 0; i < d->k * 8; i += 4) d->sum[c] = d->sum[c] * 31 + *(uint32_t *)(q + i);
         if (d->mode & 2) k_unpack(q, d->tile[c], d->l->f + p * d->k / 4, d->k / 64);
     }
@@ -57,13 +56,13 @@ void huff_bench(void *enc) {
     lin_t l = direct(e, t);
     dec_t d = {.s = l.in, .panels = l.n / 32, .k = l.k, .l = &l};
     tiles(e, d.tile, l.k * 16);
-    for (int mode = -1; mode < 4; mode++) {
+    for (int mode = -1; mode < 4; mode += mode < 0 ? 1 : 2) {
         for (volatile const uint8_t *p = k_image(t->off, 1 << 20) + (1 << 20) - (128 << 10), *end = p + (128 << 10); p < end; p += 64) (void)*p;
         d.mode = mode;
         int64_t t0 = esp_timer_get_time();
         k_both(dec_job, &d);
         int64_t us = esp_timer_get_time() - t0;
-        printf("bench weights %s%s: %d us, %.1f MB/s of int4, sums %08x %08x\n", mode < 0 ? "read only" : mode & 1 ? "new code" : "old code", mode > 1 ? " + unpack" : "", (int)us, (float)l.n * l.k / 2 / us, (unsigned)d.sum[0], (unsigned)d.sum[1]);
+        printf("bench weights %s%s: %d us, %.1f MB/s of int4, sums %08x %08x\n", mode < 0 ? "read only" : "decoded", mode > 1 ? " + unpack" : "", (int)us, (float)l.n * l.k / 2 / us, (unsigned)d.sum[0], (unsigned)d.sum[1]);
     }
     release(e, m);
 }
