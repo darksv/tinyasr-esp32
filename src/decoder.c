@@ -4,24 +4,32 @@
 enum { D = 512, AHEAD = 8 };
 int decoder_steps, decoder_passes;
 
-// A matrix of int8 with its weights in slow memory.
-static lin_t loaded(encoder_t *e, const char *name) {
-    lin_t l = matrix(e, find(e, name));
-    if (l.kind != LIN8) return l;
-    size_t n = (size_t)l.n * l.k;
-    uint8_t *w = l.n ? slow(e, n) : NULL;
+// A matrix with its weights in slow memory, from an earlier piece if they are still there (encoder_t kept).
+static lin_t loaded(encoder_t *e, const char *name, int slot) {
     const entry_t *t = find(e, name);
+    lin_t l = open_matrix(e, t, 2);
+    if (!l.n) return l;
+    size_t n = (size_t)l.n * l.k >> (l.kind == LIN4), room = (n + 32 + 63) & ~(size_t)63;
+    if (e->kept[slot]) { l.w = e->kept[slot]; return l; }
+    int keep = e->slow.at + e->keep + room + (128 << 10) <= e->slow.size;
+    uint8_t *w = keep ? e->slow.p + ((e->slow.size - e->keep - room) & ~(size_t)63) : slow(e, n);
+    if (!w) { l.n = 0; return l; }
+    if (l.kind == LIN4) { if (!codes(e, t, w)) l.n = 0; }
     // in parts: the image is seen through a window
-    for (size_t i = 0; w && i < n; i += 1 << 18) memcpy(w + i, k_image(t->off + (uint32_t)i, 1 << 18 < n - i ? 1 << 18 : (uint32_t)(n - i)), 1 << 18 < n - i ? 1 << 18 : n - i);
+    else for (size_t i = 0; i < n; i += 1 << 18) memcpy(w + i, k_image(t->off + (uint32_t)i, 1 << 18 < n - i ? 1 << 18 : (uint32_t)(n - i)), 1 << 18 < n - i ? 1 << 18 : n - i);
+    if (keep) { e->keep = e->slow.p + e->slow.size - w; e->kept[slot] = w; }
     l.w = w;
-    if (!w) l.n = 0;
     return l;
 }
 typedef struct { encoder_t *e; int8_t *tile[2]; lin_t enc, dec, out, dur, hh, proj; float *conv, *lang, *bias, gate, *g, *g2, *h, *c, *y, *o; int8_t *q; int prev, last; } dec_t;
 // y (t x ys) = l a
 static void apply(dec_t *d, const lin_t *l, const int8_t *a, const float *sa, int t, float *y, int ys) {
     apply_t p = {.e = d->e, .l = l, .a = a, .sa = sa, .t = t, .tile = {d->tile[0], d->tile[1]}, .y = y, .ys = ys};
+#ifdef ENCODER_TIMES
+    timed(l == &d->hh ? "dec hh" : l == &d->out ? "dec out" : l == &d->dec ? "dec dec" : l == &d->proj ? "dec proj" : l == &d->dur ? "dec dur" : "dec enc", apply_job, &p);
+#else
     k_both(apply_job, &p);
+#endif
 }
 static const int8_t *embedding(encoder_t *e, int id, float *s) {
     const entry_t *t = find(e, "dec.emb");
@@ -65,8 +73,8 @@ int decoder_run(encoder_t *e, const float *enc, int t, int16_t *ids, int16_t *fr
     d.h = fast(e, D * 4); d.c = fast(e, D * 4); d.y = fast(e, D * 4); d.o = fast(e, D * 4);
     const entry_t *vocabulary = find(e, "dec.emb");
     if (!d.o || !vocabulary) return -1;
-    d.enc = loaded(e, "dec.enc"); d.dec = loaded(e, "dec.dec"); d.out = loaded(e, "dec.out"); d.dur = loaded(e, "dec.dur");
-    d.hh = loaded(e, "dec.hh"); d.proj = loaded(e, "dec.proj");
+    d.enc = loaded(e, "dec.enc", 0); d.dec = loaded(e, "dec.dec", 1); d.out = loaded(e, "dec.out", 2); d.dur = loaded(e, "dec.dur", 3);
+    d.hh = loaded(e, "dec.hh", 4); d.proj = loaded(e, "dec.proj", 5);
     d.conv = floats(e, find(e, "dec.conv")); d.lang = floats(e, find(e, "dec.lang")); d.bias = floats(e, find(e, "dec.in.b"));
     const float *gate = floats(e, find(e, "dec.gate"));
     int nv = vocabulary->n, width = d.out.n;

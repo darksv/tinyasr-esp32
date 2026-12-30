@@ -1,5 +1,6 @@
 // kernels.h on the ESP32-S3: PIE assembly (pie.S), a worker on the second core, the model partition through a window.
 #include "kernels.h"
+#include "esp32s3/rom/cache.h"
 #include "esp_partition.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -68,6 +69,16 @@ void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups) {
 }
 void k_huffman(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words) { huff_decode(s, out, tab, words); }
 
+// The data cache fetches the next lines by itself while the cores work on the last ones (functions of the chip's ROM).
+void k_prefetch(int lines) {
+    Cache_Disable_DCache_Autoload();
+    if (!lines) return;
+    const struct autoload_config a = {.ena = 1, .order = CACHE_AUTOLOAD_POSITIVE, .trigger = CACHE_AUTOLOAD_MISS_TRIGGER, .size = CACHE_AUTOLOAD_STEP(lines)};
+    const struct autoload_region_config r = {.region = CACHE_AUTOLOAD_REGION0, .ena = 1, .addr = 0x3c000000, .size = 0x2000000 - 64};
+    Cache_Config_DCache_Autoload(&a);
+    Cache_Config_DCache_Region_Autoload(&r);
+    Cache_Enable_DCache_Autoload();
+}
 int k_remaps, k_remap_us;
 const uint8_t *k_image(uint32_t off, uint32_t len) {
     enum { WINDOW = 2 << 20 };

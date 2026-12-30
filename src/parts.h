@@ -45,7 +45,13 @@ static void *take(arena_t *a, size_t n) {
     a->at += n;
     return a->p + a->at - n;
 }
-static void *slow(encoder_t *e, size_t n) { return take(&e->slow, n); }
+static void *slow(encoder_t *e, size_t n) {
+    void *p = take(&e->slow, n);
+    if (e->keep && e->slow.at + e->keep > e->slow.size) { e->keep = 0; memset(e->kept, 0, sizeof e->kept); }
+    return p;
+}
+// Fast memory or none.
+static void *only_fast(encoder_t *e, size_t n) { return e->fast.at + n + 96 <= e->fast.size ? take(&e->fast, n) : NULL; }
 static void *fast(encoder_t *e, size_t n) { void *p = take(&e->fast, n); return p ? p : slow(e, n); }
 
 // ---- the image
@@ -111,9 +117,9 @@ static int stream(encoder_t *e, const entry_t *t, stream_t *s) {
 }
 #define KIND(t) ((t)->kind & 255)
 // All the codes, in the order of the image.
-static uint8_t *codes(encoder_t *e, const entry_t *t) {
+static uint8_t *codes(encoder_t *e, const entry_t *t, uint8_t *out) {
     size_t bytes = (size_t)t->n * t->k / 2, cut = (size_t)(t->kind >> 8) * 8 * t->k;
-    uint8_t *out = slow(e, bytes);
+    if (!out) out = slow(e, bytes);
     mark_t m = mark(e);
     stream_t s;
     if (!out || !stream(e, t, &s)) return NULL;
@@ -124,6 +130,7 @@ static uint8_t *codes(encoder_t *e, const entry_t *t) {
 }
 // direct: the panels will be read once or in whole passes, each core its own ones in the order of the image. Good while
 // the image's window stays (see near_).
+// direct 2: w is set by the caller.
 static lin_t open_matrix(encoder_t *e, const entry_t *t, int direct) {
     lin_t l = {0};
     if (!t) return l;
@@ -136,9 +143,10 @@ static lin_t open_matrix(encoder_t *e, const entry_t *t, int direct) {
     halves(t->b, b, t->n);
     for (int i = 0; i < l.n; i++) s[i] /= K_ONE;
     l.f = f; l.s = s; l.b = b;
+    if (direct == 2) return l;
     if (!f) l.w = k_image(t->off, t->n * t->k);
     else if (direct) { l.in = fast(e, sizeof *l.in); if (!l.in || !stream(e, t, l.in)) l.n = 0; }
-    else if (!(l.w = codes(e, t))) l.n = 0;
+    else if (!(l.w = codes(e, t, NULL))) l.n = 0;
     return l;
 }
 static lin_t matrix(encoder_t *e, const entry_t *t) { return open_matrix(e, t, 0); }

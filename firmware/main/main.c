@@ -8,6 +8,9 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
+#ifndef PREFETCH
+#define PREFETCH 4
+#endif
 void mic_task(void *);
 void status_task(void *);
 void app_run(const char *error);
@@ -101,6 +104,8 @@ void app_main(void) {
     void kernels_check(void);
     kernels_check();
 #endif
+    void k_prefetch(int lines);
+    k_prefetch(PREFETCH);
     const char *err = board_init();
     printf("board: %s\n", err ? err : "ok");
     xTaskCreatePinnedToCore(status_task, "status", 4096, NULL, 3, NULL, 0);
@@ -113,6 +118,10 @@ void app_main(void) {
         void *pf = heap_caps_aligned_alloc(64, nf, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT), *ps = heap_caps_aligned_alloc(64, ns, MALLOC_CAP_SPIRAM);
         err = pf && ps ? speech_init(&asr, pf, nf, ps, ns, 1248, 468) : "out of memory";
         printf("recognizer: %s; internal %u KB (%u left), PSRAM %u KB of which %u for the models\n", err ? err : "ok", (unsigned)(nf >> 10), (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) >> 10), (unsigned)(ns >> 10), (unsigned)(asr.enc.slow.size >> 10));
+#ifdef BENCH
+        void huff_bench(void *);
+        if (!err) huff_bench(&asr.enc);
+#endif
         if (!err) t = xTaskCreateStaticPinnedToCore(MIC_TASK, "mic", sizeof stack, NULL, 6, stack, &tcb, 0), (void)t;
 #ifdef RECORD
         if (!err) xTaskCreatePinnedToCore(record_task, "record", 4096, NULL, 4, NULL, 0);

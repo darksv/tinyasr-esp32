@@ -20,6 +20,8 @@ typedef struct {
     int16_t swoosh[2][4096];  // L, R
     uint8_t e8[641];
     uint16_t e16[641];
+    // the text decoder's weights stay at the end of slow memory from piece to piece, unless the encoder needs the place
+    uint8_t *kept[8]; size_t keep;
 } encoder_t;
 
 // Reads the image through k_image. 0, or what is wrong with it.

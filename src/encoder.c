@@ -24,7 +24,7 @@ void encoder_times(void) {
 // ---- one layer
 typedef struct {
     encoder_t *e; char name[24]; int slot, t, tp, d, h, k; float sx;  // tp: t rounded up to 32
-    int16_t *x; int8_t *a; float *sa;       // the residual state and its int8 rows
+    int16_t *x; int8_t *a, *far; float *sa; // the residual state and its int8 rows (far: their place in slow memory)
     int8_t *w; float *ws;                   // attention weights h x t x tp, scale of each row
     const int8_t *pe; int np;               // position encodings 2t - 1 x 64
     lin_t in, pos;
@@ -40,6 +40,12 @@ static void rows8_job(void *arg, int c) {
     FOR2(i, L->t, c) {
         L->sa[i] = k_round8(L->x + (size_t)i * L->d, L->a + (size_t)i * L->d, L->d) * L->sx;
     }
+}
+// x as int8. Every panel of weights reads all of it, and the weights push it out of the cache: into fast memory if it fits.
+static void rows8(layer_t *L) {
+    int8_t *a = only_fast(L->e, (size_t)L->t * L->d);
+    L->a = a ? a : L->far;
+    k_both(rows8_job, L);
 }
 static apply_t from_x(layer_t *L, const lin_t *l) { apply_t p = {.e = L->e, .l = l, .a = L->a, .sa = L->sa, .t = L->t, .tile = {L->tile[0], L->tile[1]}}; return p; }
 // x += l a, the rows of a with one scale
@@ -68,10 +74,13 @@ static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
     if (!tab || !rows || !in.n) return 0;
     // as many rows at a time as fit in fast memory: the weights are unpacked again for every block
     int room = e->fast.at < e->fast.size ? (int)((e->fast.size - e->fast.at - 128) / out.k) : 0, rb = room < 64 ? 64 : room < L->t ? room : L->t;
+    int8_t *near = NULL;  // the block's inputs
+    if (rb < L->t && (rb = room * out.k / (out.k + L->d)) >= 32) near = only_fast(e, (size_t)rb * L->d);
+    else if (rb < 64) rb = 64;
     int8_t *h = fast(e, (size_t)rb * out.k);
     if (!in.n || !out.n || !L->tile[1] || !h) return 0;
-    memset(h, 0, (size_t)rb * out.k);
-    k_both(rows8_job, L);
+    if (in.n != out.k) memset(h, 0, (size_t)rb * out.k);
+    rows8(L);
     for (int pass = !e->calibrate; pass < 2; pass++) {  // the scale is that of the whole segment
         if (pass) {
             float scale = scale_of(e, slot);
@@ -82,6 +91,7 @@ static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
         for (int t = 0; t < L->t; t += rb) {
             apply_t p = from_x(L, &in);
             p.a += (size_t)t * L->d; p.sa += t; p.t = L->t - t < rb ? L->t - t : rb;
+            if (near) p.a = memcpy(near, p.a, (size_t)p.t * L->d);
             if (!pass) { k_both(apply_job, &p); raise_to(e, slot, maxf(p.top[0], p.top[1])); continue; }
             p.h = h; p.hs = out.k; p.scale = scale_of(e, slot); p.rows = rows + t; p.mid = tab + 2048; p.unit = unit; p.smax = smax;
             k_both(map_job, &p);
@@ -153,7 +163,7 @@ static int attention(layer_t *L) {
     tiles(e, L->tile, L->d * 32);
     if (!L->ws || !L->in.n || !L->pos.n || !L->pq || !L->pt || !L->tile[1]) return 0;
     memset(L->key, 0, h * L->tp * 32);
-    k_both(rows8_job, L);
+    rows8(L);
     k_both(keys_job, L);
     release(e, m2);
     for (int c = 0; c < 2; c++) L->buf[c] = fast(e, L->tp * 4);
@@ -231,7 +241,7 @@ static int attend(layer_t *L, const char *a, const char *b, int slot, void (*job
     if (!L->in.n || !out.n || !y || !L->buf[1]) return 0;
     memset(y, 0, (size_t)L->t * out.k);
     L->part = out.k;
-    k_both(rows8_job, L);
+    rows8(L);
     if (e->calibrate) { L->y = NULL; L->top[0] = L->top[1] = 0; k_both(job, L); raise_to(e, slot, maxf(L->top[0], L->top[1])); }
     L->y = y; L->scale = scale_of(e, slot);
     k_both(job, L);
@@ -340,9 +350,9 @@ static int convolution(layer_t *L, int n) {
     tiles(e, L->tile, d * 32);
     for (int c = 0; c < 2; c++) L->buf[c] = fast(e, L->t * 64);
     if (!L->in.n || !L->tile[1] || !L->buf[1]) return 0;
-    k_both(rows8_job, L);
     L->sig = fast(e, 4096); L->rows = fast(e, 2 * L->t * sizeof(k_row_t));
     if (!L->sig || !L->rows) return 0;
+    rows8(L);
     for (int i = 0; i < 4096; i++) L->sig[i] = (int8_t)fround(127 * sigmoid_t(e, (i - 2048) / 128.0f));
     float top = 1e-9f;
     for (int i = 0; i < L->t; i++) top = maxf(top, L->sa[i]);
@@ -359,7 +369,7 @@ static int convolution(layer_t *L, int n) {
     L->edge = slow(e, (size_t)2 * d * k * 4);
     if (!L->edge || !y || !ec || !eh || !ee || !bc || !bh) return 0;
     L->dwb = floats(e, bc); L->chb = floats(e, bh);
-    const uint8_t *qc = codes(e, ec), *qh = codes(e, eh), *qe = codes(e, ee);
+    const uint8_t *qc = codes(e, ec, NULL), *qh = codes(e, eh, NULL), *qe = codes(e, ee, NULL);
     if (!qe) return 0;
     // the image's window must not move under both cores
     near_(ec);
@@ -445,8 +455,8 @@ static int layer(layer_t *L) {
     mark_t m = mark(e);
     size_t n = (size_t)L->t * L->d;
     int16_t *orig = slow(e, n * 2);
-    L->a = slow(e, n); L->sa = fast(e, L->t * 4);
-    if (!L->a || !L->sa || !orig) return 0;
+    L->far = slow(e, n); L->sa = fast(e, L->t * 4);
+    if (!L->far || !L->sa || !orig) return 0;
     memcpy(orig, L->x, n * 2);
     L->orig = orig;
     if (!attention(L)) return 0;
@@ -761,7 +771,7 @@ int encoder_crc(encoder_t *e, int i, uint32_t *hash, uint32_t *crc) {
     *hash = 0;
     if (KIND(t) != LIN4) return 1;
     e->slow.at = e->fast.at = 0;
-    const uint8_t *q = codes(e, t);
+    const uint8_t *q = codes(e, t, NULL);
     uint32_t c = ~0u;
     if (!q) return 0;
     for (size_t n = (size_t)t->n * t->k / 2; n--; q++) { c ^= *q; for (int b = 0; b < 8; b++) c = c >> 1 ^ (0xedb88320u & (0u - (c & 1))); }

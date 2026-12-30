@@ -425,3 +425,48 @@ pie_columns8:
 .Lcolumns_end:
     retw
     .size pie_columns8, . - pie_columns8
+
+// huff_decode2: as huff_decode, two bytes from each 32 bits
+    .align 4
+    .global huff_decode2
+    .type huff_decode2, @function
+huff_decode2:
+    entry a1, 32
+    mov a6, a2
+    l32i a8, a6, 4
+    l32i a9, a6, 8
+    l32i a10, a6, 12
+    l32i a2, a6, 0
+    loopnez a5, .Lhuff2_end
+    .irp i, 0, 2
+    ssr a10
+    src a11, a9, a8
+    extui a12, a11, 0, 12
+    addx2 a12, a12, a4
+    l16ui a12, a12, 0
+    extui a14, a12, 8, 4
+    s8i a12, a3, \i
+    ssr a14
+    srl a11, a11
+    extui a13, a11, 0, 12
+    addx2 a13, a13, a4
+    l16ui a13, a13, 0
+    add a10, a10, a14
+    extui a14, a13, 8, 4
+    s8i a13, a3, \i + 1
+    add a10, a10, a14
+    bbci a10, 5, .Lfull2\i
+    mov a8, a9
+    l32i a9, a2, 0
+    addi a2, a2, 4
+    addi a10, a10, -32
+.Lfull2\i:
+    .endr
+    addi a3, a3, 4
+.Lhuff2_end:
+    s32i a2, a6, 0
+    s32i a8, a6, 4
+    s32i a9, a6, 8
+    s32i a10, a6, 12
+    retw
+    .size huff_decode2, . - huff_decode2
