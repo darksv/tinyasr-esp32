@@ -98,7 +98,7 @@ static int vad_matrix(encoder_t *e, arena_t *a, const char *name, lin_t *l) {
     return 1;
 }
 vad_t *vad_new(encoder_t *e, void *mem, size_t n) {
-    arena_t a = {mem, n, 0, 0};
+    arena_t a = {mem, n, 0, 0, 0};
     vad_t *v = take(&a, sizeof *v);
     if (!v) return NULL;
     memset(v, 0, sizeof *v);
@@ -196,7 +196,7 @@ const char *speech_init(speech_t *s, void *pf, size_t nf, void *ps, size_t ns, i
     size_t own = SPEECH_BYTES(chunks, longest);
     if (ns < own + (1 << 20)) return "too little memory";
     memset(s, 0, sizeof *s);
-    arena_t a = {ps, own, 0, 0};
+    arena_t a = {ps, own, 0, 0, 0};
     s->chunks = chunks; s->longest = longest;
     s->ring = take(&a, (size_t)chunks * CHUNK * 2); s->prob = take(&a, chunks);
     int n = SPEECH_SAMPLES(longest);

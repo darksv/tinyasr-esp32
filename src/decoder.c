@@ -66,7 +66,7 @@ static void step(dec_t *d, int id) {
 static int largest(const float *v, int from, int n) { int b = from; for (int i = from + 1; i < n; i++) if (v[i] > v[b]) b = i; return b; }
 
 int decoder_run(encoder_t *e, const float *enc, int t, int16_t *ids, int16_t *frames, int max) {
-    e->fast.at = e->slow.at = 0;
+    e->fast.at = e->slow.at = e->fast.top = 0;
     dec_t d = {.e = e};
     tiles(e, d.tile, D * 16);
     d.g = fast(e, 4 * D * 4); d.g2 = fast(e, 4 * D * 4); d.q = fast(e, D);

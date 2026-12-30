@@ -13,6 +13,13 @@ void timed(const char *name, void (*f)(void *, int), void *arg);
 #define k_both(f, ...) timed(#f, f, __VA_ARGS__)
 #endif
 
+#ifdef ENCODER_TIMES
+#include "esp_cpu.h"
+extern uint32_t k_cycles[2][8];
+#define CYC(c, i, x) do { uint32_t t_ = esp_cpu_get_cycle_count(); x; k_cycles[c][i] += esp_cpu_get_cycle_count() - t_; } while (0)
+#else
+#define CYC(c, i, x) x
+#endif
 #define FOR2(i, n, c) for (int i = (c) * (n) / 2; i < ((c) + 1) * (n) / 2; i++)
 #define ACC _Alignas(16) int32_t
 enum { F, LIN4, RAW4, LIN8, ROW8, BYTES };
@@ -35,13 +42,13 @@ static inline int16_t q16(float v) { return (int16_t)clamp(fround(v), -32768, 32
 static inline float maxf(float a, float b) { return a > b ? a : b; }
 
 // ---- memory: two stacks, released to a mark
-typedef struct { size_t f, s; } mark_t;
-static mark_t mark(encoder_t *e) { mark_t m = {e->fast.at, e->slow.at}; return m; }
-static void release(encoder_t *e, mark_t m) { e->fast.at = m.f; e->slow.at = m.s; }
+typedef struct { size_t f, s, top; } mark_t;
+static mark_t mark(encoder_t *e) { mark_t m = {e->fast.at, e->slow.at, e->fast.top}; return m; }
+static void release(encoder_t *e, mark_t m) { e->fast.at = m.f; e->slow.at = m.s; e->fast.top = m.top; }
 static void *take(arena_t *a, size_t n) {
     n = (n + 32 + 63) & ~(size_t)63;  // the kernels read up to 32 bytes past the end
-    if (a->at + n > a->peak) a->peak = a->at + n;
-    if (a->at + n > a->size) return NULL;
+    if (a->at + a->top + n > a->peak) a->peak = a->at + a->top + n;
+    if (a->at + a->top + n > a->size) return NULL;
     a->at += n;
     return a->p + a->at - n;
 }
@@ -51,7 +58,7 @@ static void *slow(encoder_t *e, size_t n) {
     return p;
 }
 // Fast memory or none.
-static void *only_fast(encoder_t *e, size_t n) { return e->fast.at + n + 96 <= e->fast.size ? take(&e->fast, n) : NULL; }
+static void *only_fast(encoder_t *e, size_t n) { return e->fast.at + e->fast.top + n + 96 <= e->fast.size ? take(&e->fast, n) : NULL; }
 static void *fast(encoder_t *e, size_t n) { void *p = take(&e->fast, n); return p ? p : slow(e, n); }
 
 // ---- the image
@@ -94,9 +101,8 @@ typedef struct { stream_t *s; uint8_t *out[2]; int words[2]; } huff_t;
 
 static void rewind_core(stream_t *s, int c) { const uint32_t *in = s->in[c]; s->s[c] = (k_huff_t){in + 2, in[0], in[1], 0}; }
 static void huff_job(void *arg, int c) { huff_t *h = arg; if (h->words[c]) { rewind_core(h->s, c); k_huffman(&h->s->s[c], h->out[c], h->s->tab, h->words[c]); } }
-static int stream(encoder_t *e, const entry_t *t, stream_t *s) {
-    uint16_t *tab = s->tab = fast(e, 8192);
-    if (!tab) return 0;
+static void fill_stream(const entry_t *t, stream_t *s) {
+    uint16_t *tab = s->tab;
     const uint8_t *src = k_image(t->off, (t->f ? t->f : t->s) - t->off);
     int len[16], code = 0, first[16];
     for (int i = 0; i < 16; i++) len[i] = src[i / 2] >> (i & 1) * 4 & 15;
@@ -113,6 +119,11 @@ static int stream(encoder_t *e, const entry_t *t, stream_t *s) {
     }
     s->in[0] = (const uint32_t *)(src + 8);
     s->in[1] = (const uint32_t *)(t->off2 ? src + (t->off2 - t->off) : src + 8);
+}
+static int stream(encoder_t *e, const entry_t *t, stream_t *s) {
+    s->tab = fast(e, 8192);
+    if (!s->tab) return 0;
+    fill_stream(t, s);
     return 1;
 }
 #define KIND(t) ((t)->kind & 255)
@@ -131,23 +142,44 @@ static uint8_t *codes(encoder_t *e, const entry_t *t, uint8_t *out) {
 // direct: the panels will be read once or in whole passes, each core its own ones in the order of the image. Good while
 // the image's window stays (see near_).
 // direct 2: w is set by the caller.
-static lin_t open_matrix(encoder_t *e, const entry_t *t, int direct) {
+static lin_t take_matrix(encoder_t *e, const entry_t *t, int direct) {  // its memory
     lin_t l = {0};
     if (!t) return l;
     l.kind = KIND(t); l.n = t->n; l.k = t->k;
-    float *s = fast(e, t->n * 4), *b = fast(e, t->n * 4);
-    int8_t *f = l.kind == LIN4 ? fast(e, t->n * t->k / 64) : NULL;
-    if (!s || !b || (!f && l.kind == LIN4)) { l.n = 0; return l; }
-    if (f) memcpy(f, k_image(t->f, t->n * t->k / 64), t->n * t->k / 64);
-    halves(t->s, s, t->n);
-    halves(t->b, b, t->n);
-    for (int i = 0; i < l.n; i++) s[i] /= K_ONE;
-    l.f = f; l.s = s; l.b = b;
-    if (direct == 2) return l;
-    if (!f) l.w = k_image(t->off, t->n * t->k);
-    else if (direct) { l.in = fast(e, sizeof *l.in); if (!l.in || !stream(e, t, l.in)) l.n = 0; }
-    else if (!(l.w = codes(e, t, NULL))) l.n = 0;
+    l.s = fast(e, t->n * 4); l.b = fast(e, t->n * 4);
+    if (l.kind == LIN4) l.f = fast(e, t->n * t->k / 64);
+    if (!l.s || !l.b || (!l.f && l.kind == LIN4)) l.n = 0;
+    if (l.f && direct == 1 && (!(l.in = fast(e, sizeof *l.in)) || !(l.in->tab = fast(e, 8192)))) l.n = 0;
     return l;
+}
+static void fill_matrix(const entry_t *t, lin_t *l) {  // its scales
+    float *s = (float *)l->s;
+    if (l->f) memcpy((int8_t *)l->f, k_image(t->f, t->n * t->k / 64), t->n * t->k / 64);
+    halves(t->s, s, t->n);
+    halves(t->b, (float *)l->b, t->n);
+    for (int i = 0; i < l->n; i++) s[i] *= 1 / K_ONE;
+    if (l->in) fill_stream(t, l->in);
+}
+static lin_t open_matrix(encoder_t *e, const entry_t *t, int direct) {
+    lin_t l = take_matrix(e, t, direct);
+    if (!l.n) return l;
+    fill_matrix(t, &l);
+    if (direct == 2) return l;
+    if (!l.f) l.w = k_image(t->off, t->n * t->k);
+    else if (!direct && !(l.w = codes(e, t, NULL))) l.n = 0;
+    return l;
+}
+// Two int4 matrices that follow each other in the image (see near_), one on each core.
+typedef struct { const entry_t *t[2]; lin_t *l[2]; } fill_t;
+static void fill_job(void *arg, int c) { const fill_t *p = arg; if (p->l[c]->n) fill_matrix(p->t[c], p->l[c]); }
+static void open_two(encoder_t *e, const entry_t *ta, const entry_t *tb, int direct, lin_t *a, lin_t *b) {
+    *a = take_matrix(e, ta, direct); *b = take_matrix(e, tb, direct);
+    if (!a->n || !b->n) { a->n = b->n = 0; return; }
+    fill_t p = {{ta, tb}, {a, b}};
+    k_both(fill_job, &p);
+    if (direct) return;
+    if (!(a->w = codes(e, ta, NULL))) a->n = 0;
+    if (!(b->w = codes(e, tb, NULL))) b->n = 0;
 }
 static lin_t matrix(encoder_t *e, const entry_t *t) { return open_matrix(e, t, 0); }
 static lin_t direct(encoder_t *e, const entry_t *t) { return open_matrix(e, t, 1); }
@@ -235,9 +267,9 @@ static void add_job(void *arg, int c) {
     k_out_t o;
     rewind_(p->l, c);
     FOR2(j, p->l->n / 16, c) {
-        panel(p->l, j, p->tile[c], c);
-        out16(&o, p->l, j, p->unit, p->smax);
-        k_add_rows(p->a, p->tile[c], p->l->k / 32, &o, p->rows, 0, p->t, p->x + j * 16, p->l->n);
+        CYC(c, 0, panel(p->l, j, p->tile[c], c));
+        CYC(c, 1, out16(&o, p->l, j, p->unit, p->smax));
+        CYC(c, 2, k_add_rows(p->a, p->tile[c], p->l->k / 32, &o, p->rows, 0, p->t, p->x + j * 16, p->l->n));
     }
 }
 static void map_job(void *arg, int c) {
@@ -245,14 +277,21 @@ static void map_job(void *arg, int c) {
     k_out_t o;
     rewind_(p->l, c);
     FOR2(j, p->l->n / 16, c) {
-        panel(p->l, j, p->tile[c], c);
-        out16(&o, p->l, j, p->unit, p->smax);
-        k_map_rows(p->a, p->tile[c], p->l->k / 32, &o, p->rows, 1, p->t, p->h + j * 16, p->hs, p->mid);
+        CYC(c, 3, panel(p->l, j, p->tile[c], c));
+        CYC(c, 4, out16(&o, p->l, j, p->unit, p->smax));
+        CYC(c, 5, k_map_rows(p->a, p->tile[c], p->l->k / 32, &o, p->rows, 1, p->t, p->h + j * 16, p->hs, p->mid));
     }
 }
 static float scale_of(encoder_t *e, int i) { return maxf(e->calib[i], 1e-6f) / 127; }
 static void raise_to(encoder_t *e, int i, float v) { if (v > e->calib[i]) e->calib[i] = v; }
-static void tiles(encoder_t *e, int8_t **t, size_t n) { for (int c = 0; c < 2; c++) t[c] = fast(e, n); }
+// A buffer for each core. The second one is far from the first: cores that read the same bank of SRAM wait for each other.
+static void tiles(encoder_t *e, int8_t **t, size_t n) {
+    t[0] = fast(e, n); t[1] = fast(e, n);
+    size_t took = (n + 32 + 63) & ~(size_t)63;
+    if ((uint8_t *)t[1] != e->fast.p + e->fast.at - took) return;
+    e->fast.at -= took; e->fast.top += took;
+    t[1] = (int8_t *)e->fast.p + ((e->fast.size - e->fast.top) & ~(size_t)63);
+}
 // n values as int8; returns their scale
 static float round8(const float *f, int8_t *q, int n) {
     float m = 1e-9f;

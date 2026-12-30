@@ -1,5 +1,5 @@
 // PIE (ESP32-S3 vector) kernels, 16 outputs at a time. All pointers must be 16-byte aligned.
-    .text
+    .section .iram1.pie, "ax"
 
 // void pie_panel(const int8_t *a, const int8_t *w, void *acc, int k32)
 // 16 sums over k32 * 32 steps p of a[p] * w[p][lane], as the raw QACC (20-bit lanes: 0-7 at acc, 8-15 at acc + 32).
@@ -220,36 +220,6 @@ pie_round8:
     .size pie_round8, . - pie_round8
 
 // ---- a row times a panel, scaled to 16 bits (kernels.h, k_out_t: mul at 0, b at 32, lo 64, hi 66, tmp from 68)
-// The sums >> 4 of 8 lanes (160 bits at a8 + in) as int16 at a8 + out.
-.macro lanes16 in, out
-    l32i a10, a8, \in
-    l32i a11, a8, \in + 4
-    l32i a12, a8, \in + 8
-    ssai 24
-    src a13, a11, a10
-    slli a14, a10, 12
-    ssai 16
-    src a13, a13, a14
-    slli a14, a11, 4
-    src a14, a12, a14
-    s32i a13, a8, \out
-    s32i a14, a8, \out + 4
-    l32i a10, a8, \in + 12
-    l32i a11, a8, \in + 16
-    ssai 20
-    src a13, a10, a12
-    ssai 28
-    src a14, a11, a10
-    slli a13, a13, 16
-    slli a14, a14, 16
-    extui a10, a10, 8, 16
-    extui a11, a11, 16, 16
-    ssai 16
-    src a13, a10, a13
-    src a14, a11, a14
-    s32i a13, a8, \out + 8
-    s32i a14, a8, \out + 12
-.endm
 // a2 a, a3 w, a4 k32, a5 k_out_t, a6 k_row_t: the 16 values in q0, q1. Spoils a2, a3, a5, a6, a8 to a14.
 // QACC with 20 in every lane
     .section .dram1.qacc20, "aw"
@@ -257,7 +227,10 @@ pie_round8:
 qacc20:
     .word 0x1400014, 0x40001400, 0x140001, 0x14000140, 0x14000, 0x0, 0x0, 0x0
     .word 0x1400014, 0x40001400, 0x140001, 0x14000140, 0x14000, 0x0, 0x0, 0x0
-    .text
+row16c:
+    .fill 16, 1, 1
+    .fill 16, 1, 0x80
+    .section .iram1.pie, "ax"
 .macro row16 name
     movi a9, qacc20
     ee.ld.qacc_l.l.128.ip a9, 16
@@ -280,16 +253,32 @@ qacc20:
     .endr
     ee.vld.128.ip q5, a2, 16
 .L\name\()_sum:
+    // v = sum >> 4 has 16 bits. ee.srcmb shifts QACC itself, too, and saturates what it returns:
+    // the high bytes, and v - 256 high - 128 for the low ones
     addi a8, a5, 80
     mov a9, a8
+    movi a10, 4
+    movi a11, 8
+    ee.srcmb.s8.qacc q1, a10, 0
     ee.st.qacc_l.l.128.ip a9, 16
     ee.st.qacc_l.h.32.ip a9, 16
     ee.st.qacc_h.l.128.ip a9, 16
     ee.st.qacc_h.h.32.ip a9, 4
-    lanes16 0, 0
-    lanes16 32, 16
-    ee.vld.128.ip q0, a8, 16
-    ee.vld.128.ip q1, a8, 16
+    movi a12, row16c
+    ee.srcmb.s8.qacc q1, a11, 0
+    ee.vld.128.ip q2, a12, 16
+    ee.vld.128.ip q3, a12, 0
+    ee.ld.qacc_l.l.128.ip a8, 16
+    ee.ld.qacc_l.h.32.ip a8, 16
+    ee.ld.qacc_h.l.128.ip a8, 16
+    ee.ld.qacc_h.h.32.ip a8, 0
+    ee.vmulas.s8.qacc q1, q3
+    ee.vmulas.s8.qacc q1, q3
+    ee.vmulas.s8.qacc q2, q3
+    movi a10, 0
+    ee.srcmb.s8.qacc q0, a10, 0
+    ee.xorq q0, q0, q3
+    ee.vzip.8 q0, q1
     ee.vldbc.16.ip q5, a6, 2
     ssai 15
     ee.vmul.s16 q0, q0, q5
@@ -426,47 +415,4 @@ pie_columns8:
     retw
     .size pie_columns8, . - pie_columns8
 
-// huff_decode2: as huff_decode, two bytes from each 32 bits
-    .align 4
-    .global huff_decode2
-    .type huff_decode2, @function
-huff_decode2:
-    entry a1, 32
-    mov a6, a2
-    l32i a8, a6, 4
-    l32i a9, a6, 8
-    l32i a10, a6, 12
-    l32i a2, a6, 0
-    loopnez a5, .Lhuff2_end
-    .irp i, 0, 2
-    ssr a10
-    src a11, a9, a8
-    extui a12, a11, 0, 12
-    addx2 a12, a12, a4
-    l16ui a12, a12, 0
-    extui a14, a12, 8, 4
-    s8i a12, a3, \i
-    ssr a14
-    srl a11, a11
-    extui a13, a11, 0, 12
-    addx2 a13, a13, a4
-    l16ui a13, a13, 0
-    add a10, a10, a14
-    extui a14, a13, 8, 4
-    s8i a13, a3, \i + 1
-    add a10, a10, a14
-    bbci a10, 5, .Lfull2\i
-    mov a8, a9
-    l32i a9, a2, 0
-    addi a2, a2, 4
-    addi a10, a10, -32
-.Lfull2\i:
-    .endr
-    addi a3, a3, 4
-.Lhuff2_end:
-    s32i a2, a6, 0
-    s32i a8, a6, 4
-    s32i a9, a6, 8
-    s32i a10, a6, 12
-    retw
-    .size huff_decode2, . - huff_decode2
+

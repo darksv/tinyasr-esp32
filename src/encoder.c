@@ -5,6 +5,7 @@
 // where the time goes: every parallel job, and what one core does before it
 static struct { const char *name; int64_t us, before; int calls; } times[40];
 static int64_t last_end;
+uint32_t k_cycles[2][8];
 void timed(const char *name, void (*f)(void *, int), void *arg) {
     int i = 0;
     int64_t t = esp_timer_get_time();
@@ -18,6 +19,8 @@ void timed(const char *name, void (*f)(void *, int), void *arg) {
 void encoder_times(void) {
     for (int i = 0; i < 40 && times[i].name; i++) { printf("  %-14s %6.0f ms %4d calls, %5.0f ms before\n", times[i].name, times[i].us / 1e3, times[i].calls, times[i].before / 1e3); times[i].us = times[i].before = times[i].calls = 0; }
     last_end = 0;
+    for (int c = 0; c < 2; c++) { printf("  core %d, ms: add: weights %.0f, scales %.0f, rows %.0f; map: %.0f, %.0f, %.0f\n", c, k_cycles[c][0] / 24e4, k_cycles[c][1] / 24e4, k_cycles[c][2] / 24e4, k_cycles[c][3] / 24e4, k_cycles[c][4] / 24e4, k_cycles[c][5] / 24e4); }
+    memset(k_cycles, 0, sizeof k_cycles);
 }
 #endif
 
@@ -64,8 +67,9 @@ static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
     near_(ea);
     // all rows at once if the hidden values fit in fast memory; else the codes are kept in slow memory, for every block
     size_t rest = 2 * 8192 + 4 * 4 * 512 + 4096 + (size_t)L->t * 8 + ((size_t)ea->n + eb->n) * 8 + ((size_t)ea->n * ea->k + (size_t)eb->n * eb->k) / 64 + 2 * 16 * (eb->k > ea->k ? eb->k : ea->k) + 1024;
-    int once = e->fast.at + rest + (size_t)L->t * eb->k <= e->fast.size;
-    lin_t in = open_matrix(e, ea, once), out = open_matrix(e, eb, once);
+    int once = e->fast.at + e->fast.top + rest + (size_t)L->t * eb->k <= e->fast.size;
+    lin_t in, out;
+    open_two(e, ea, eb, once, &in, &out);
     tiles(e, L->tile, (out.k > in.k ? out.k : in.k) * 16);
     // swoosh in the scale of h, for values in steps of 1 / unit
     float smax = largest_scale(&in), unit = 128;
@@ -73,7 +77,7 @@ static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
     k_row_t *rows = fast(e, L->t * sizeof *rows);
     if (!tab || !rows || !in.n) return 0;
     // as many rows at a time as fit in fast memory: the weights are unpacked again for every block
-    int room = e->fast.at < e->fast.size ? (int)((e->fast.size - e->fast.at - 128) / out.k) : 0, rb = room < 64 ? 64 : room < L->t ? room : L->t;
+    int room = e->fast.at + e->fast.top + 128 < e->fast.size ? (int)((e->fast.size - e->fast.top - e->fast.at - 128) / out.k) : 0, rb = room < 64 ? 64 : room < L->t ? room : L->t;
     int8_t *near = NULL;  // the block's inputs
     if (rb < L->t && (rb = room * out.k / (out.k + L->d)) >= 32) near = only_fast(e, (size_t)rb * L->d);
     else if (rb < 64) rb = 64;
@@ -156,7 +160,7 @@ static int attention(layer_t *L) {
     L->w = slow(e, (size_t)h * t * L->tp); L->ws = slow(e, h * t * 4);
     mark_t m = mark(e);
     near_(layer_entry(e, L->name, "att"));
-    L->in = direct(e, layer_entry(e, L->name, "att")); L->pos = direct(e, layer_entry(e, L->name, "pos"));
+    open_two(e, layer_entry(e, L->name, "att"), layer_entry(e, L->name, "pos"), 1, &L->in, &L->pos);
     L->q = fast(e, h * t * 32); L->key = fast(e, h * L->tp * 32); L->sq = fast(e, h * t * 4); L->sk = fast(e, h * L->tp * 4);
     L->pt = fast(e, (size_t)h * 4 * L->np * 4); L->pq = slow(e, h * t * 16);
     mark_t m2 = mark(e);
@@ -231,8 +235,8 @@ static int attend(layer_t *L, const char *a, const char *b, int slot, void (*job
     encoder_t *e = L->e;
     mark_t m = mark(e);
     near_(layer_entry(e, L->name, a));
-    L->in = direct(e, layer_entry(e, L->name, a));
-    lin_t out = direct(e, layer_entry(e, L->name, b));
+    lin_t out;
+    open_two(e, layer_entry(e, L->name, a), layer_entry(e, L->name, b), 1, &L->in, &out);
     tiles(e, L->tile, (2 * L->d > out.k ? 2 * L->d : out.k) * 16);
     int8_t *y = fast(e, (size_t)L->t * out.k);
     mark_t m2 = mark(e);
@@ -679,6 +683,10 @@ static void down_job(void *arg, int c) {
         for (int j = 0; j < d; j++) p->y[(size_t)i * d + j] = q16(v[j]);
     }
 }
+static void keep_job(void *arg, int c) {
+    const scale_t *p = arg;
+    FOR2(i, p->n, c) memcpy(p->y + (size_t)i * p->ds, p->x + (size_t)i * p->d, p->d * 2);
+}
 static void comb_job(void *arg, int c) {
     const scale_t *p = arg;
     FOR2(i, p->n, c) {
@@ -692,7 +700,7 @@ int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
     if (!ce || ce->n > 32 || t < 9) return 0;
     memcpy(cfg, k_image(ce->off, ce->n * 4), ce->n * 4);
     int ns = (int)cfg[0], n = ((t - 2 - 3) / 2 + 1) - 2, dim = 0, first = 0, total = 0;
-    e->fast.at = e->slow.at = 0;
+    e->fast.at = e->slow.at = e->fast.top = 0;
     float sx = (e->calibrate ? 256.0f : 2 * e->calib[0]) / 32767;  // the residual state: twice what calibration met
     for (int s = 0; s < ns; s++) total = (int)cfg[1 + s * 5] > total ? (int)cfg[1 + s * 5] : total;
     int16_t *full = slow(e, (size_t)n * total * 2), *x = slow(e, (size_t)n * total * 2);
@@ -703,7 +711,8 @@ int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
     for (int s = 0; s < ns; s++) {
         int d = (int)cfg[1 + s * 5], nl = (int)cfg[2 + s * 5], ds = (int)cfg[3 + s * 5], h = (int)cfg[4 + s * 5], k = (int)cfg[5 + s * 5], st = (n + ds - 1) / ds;
         mark_t m = mark(e);
-        if (d > dim) for (int i = n - 1; i >= 0; i--) { memmove(x + (size_t)i * d, x + (size_t)i * dim, dim * 2); memset(x + (size_t)i * d + dim, 0, (d - dim) * 2); }
+        if (d == dim) { }
+        else if (d > dim) for (int i = n - 1; i >= 0; i--) { memmove(x + (size_t)i * d, x + (size_t)i * dim, dim * 2); memset(x + (size_t)i * d + dim, 0, (d - dim) * 2); }
         else if (d < dim) for (int i = 0; i < n; i++) memmove(x + (size_t)i * d, x + (size_t)i * dim, d * 2);
         dim = d;
         int16_t *y = x;
@@ -732,7 +741,8 @@ int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
             k_both(comb_job, &(scale_t){x, y, w, n, st, d, ds});
         }
         // the output: this stack's channels, over those of the earlier ones
-        for (int i = 0; i < n; i++) memcpy(full + (size_t)i * total, x + (size_t)i * d, d * 2);
+        scale_t kp = {x, full, NULL, n, 0, d, total};
+        k_both(keep_job, &kp);
         release(e, m);
     }
     const float *w = floats(e, find(e, "down"));
@@ -756,7 +766,7 @@ const char *encoder_init(encoder_t *e, void *pf, size_t nf, void *ps, size_t ns)
     for (int i = 0; i < e->entries; i++) e->hash[i] = ((const entry_t *)e->dir)[i].hash;
     ps = (uint8_t *)ps + nd; ns -= nd;
     e->block = 128;
-    e->fast.p = pf; e->fast.size = nf; e->slow.p = ps; e->slow.size = ns;
+    e->fast.p = pf; e->fast.size = nf & ~(size_t)63; e->slow.p = ps; e->slow.size = ns;
     const entry_t *c = find(e, "calib");
     if (c && c->n == ENC_CALIB) memcpy(e->calib, k_image(c->off, sizeof e->calib), sizeof e->calib);
     else if (c) return "calibration of another version";
@@ -770,7 +780,7 @@ int encoder_crc(encoder_t *e, int i, uint32_t *hash, uint32_t *crc) {
     if (i >= e->entries) return 0;
     *hash = 0;
     if (KIND(t) != LIN4) return 1;
-    e->slow.at = e->fast.at = 0;
+    e->slow.at = e->fast.at = e->fast.top = 0;
     const uint8_t *q = codes(e, t, NULL);
     uint32_t c = ~0u;
     if (!q) return 0;

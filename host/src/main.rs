@@ -17,7 +17,7 @@ const FAST: usize = 324 << 10;
 const SLOW: usize = 64 << 20;
 
 #[repr(C)]
-struct Arena { p: *mut u8, size: usize, at: usize, peak: usize }
+struct Arena { p: *mut u8, size: usize, at: usize, peak: usize, top: usize }
 #[repr(C)]
 struct Encoder {
     dir: *const u8, entries: i32, hash: [u32; 560], fast: Arena, slow: Arena, calib: [f32; CALIB], block: i32, calibrate: i32,

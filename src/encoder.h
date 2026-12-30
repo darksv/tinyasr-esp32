@@ -4,7 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-typedef struct { uint8_t *p; size_t size, at, peak; } arena_t;  // 64-byte aligned; peak counts what did not fit, too
+typedef struct { uint8_t *p; size_t size, at, peak, top; } arena_t;  // 64-byte aligned, top: taken from the end; peak counts what did not fit, too
 
 enum { ENC_LAYERS = 15, ENC_SLOTS = 8, ENC_FRONT = 5, ENC_ENTRIES = 560, ENC_CALIB = 1 + ENC_FRONT + ENC_LAYERS * ENC_SLOTS };
 
