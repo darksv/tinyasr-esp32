@@ -31,6 +31,20 @@ static void sums(const int8_t *a, const int8_t *w, int32_t *o, int n, int astrid
     if (!_mm256_testz_si256(out, out)) { k_saturated++; if (!k_wide) sat(a, w, o, n, astride); }
 }
 void k_panel(const int8_t *a, const int8_t *w, int32_t *out, int k32) { sums(a, w, out, k32 * 32, 0); }
+static int lim16(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static void out16(const int8_t *a, const int8_t *w, int k32, const k_out_t *o, const k_row_t *r, int *v) {
+    int32_t s[16];
+    sums(a, w, s, k32 * 32, 0);
+    for (int i = 0; i < 16; i++) v[i] = lim16((int16_t)(lim16(((s[i] + 20) >> 4) * r->st >> 15, r->nlim, r->lim) * o->mul[i] >> r->sar) + o->b[i], -32768, 32767);
+}
+void k_add_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int rstep, int t, int16_t *x, int xs) {
+    int v[16];
+    for (; t--; a += k32 * 32, r += rstep, x += xs) { out16(a, w, k32, o, r, v); for (int i = 0; i < 16; i++) x[i] = (int16_t)lim16(x[i] + v[i], -32768, 32767); }
+}
+void k_map_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int rstep, int t, int8_t *h, int hs, const int8_t *mid) {
+    int v[16];
+    for (; t--; a += k32 * 32, r += rstep, h += hs) { out16(a, w, k32, o, r, v); for (int i = 0; i < 16; i++) h[i] = mid[lim16(v[i], o->lo, o->hi)]; }
+}
 void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int taps, int stride) { sums(x, w, out, taps, stride); }
 void k_patch7(const int8_t *x, const int8_t *w, int32_t *out, int stride, int row) {
     int8_t col[49 * 16];

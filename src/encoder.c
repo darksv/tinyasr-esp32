@@ -165,10 +165,11 @@ static inline float tanh_t(const encoder_t *e, float v) { int i = fround(v * 128
 // ---- jobs over a matrix: every output for t rows of a (int8, stride k), scale sa[row] or sa1
 typedef struct {
     encoder_t *e; const lin_t *l; const int8_t *a; const float *sa; float sa1; int t; int8_t *tile[2];
-    int16_t *x; float inv;                 // x += out * inv (int16)
+    int16_t *x;                            // x += out * unit (int16, add_job)
     int8_t *h; int hs; int r; float scale; // or h (stride hs) = swoosh(out) / scale
     float *y; int ys;                      // or y (stride ys) = out
     float top[2];                          // or only the largest |swoosh(out)|
+    k_row_t *rows; const int8_t *mid; float unit, smax;  // in 16 bits: out in units of 1 / unit
 } apply_t;
 static void apply_job(void *arg, int c) {
     apply_t *p = arg;
@@ -176,20 +177,50 @@ static void apply_job(void *arg, int c) {
     int8_t *tile = p->tile[c];
     float mul = p->h ? swoosh_mul(p->scale) : 0;
     const int16_t *tab = p->e->swoosh[p->r];
-    float v[16], b[16], m = p->x ? p->inv : p->h ? 128 : 1;
+    float v[16], b[16], m = p->h ? 128 : 1;
     FOR2(j, l->n / 16, c) {
         panel(l, j, tile);
         for (int i = 0; i < 16; i++) b[i] = l->b[j * 16 + i] * m;
         for (int t = 0; t < p->t; t++) {
             row16b(l, j, tile, p->a + (size_t)t * l->k, (p->sa ? p->sa[t] : p->sa1) * m, b, v);
-            if (p->x) { int16_t *x = p->x + (size_t)t * l->n + j * 16; for (int i = 0; i < 16; i++) x[i] = (int16_t)clamp(x[i] + fround(v[i]), -32768, 32767); }
-            else if (p->h) { int8_t *h = p->h + (size_t)t * p->hs + j * 16; for (int i = 0; i < 16; i++) h[i] = q8(swoosh_128(tab, v[i]) * mul); }
+            if (p->h) { int8_t *h = p->h + (size_t)t * p->hs + j * 16; for (int i = 0; i < 16; i++) h[i] = q8(swoosh_128(tab, v[i]) * mul); }
             else if (p->y) { float *y = p->y + (size_t)t * p->ys + j * 16; for (int i = 0; i < 16; i++) y[i] = v[i]; }
             else for (int i = 0; i < 16; i++) p->top[c] = maxf(p->top[c], fabsf(swoosh_f(v[i], p->r)));
         }
     }
 }
-static void add_job(void *arg, int c) { apply_job(arg, c); }
+// sums of 16 bits (>> 4) times st times mul (the row of l with the largest scale has 32767) are out * unit
+static k_row_t row_scale(float r) {
+    int sar = 0;
+    float st = r;
+    while (st < 16384 && sar < 30) { st *= 2; sar++; }
+    int lim = sar < 15 ? 1 << sar : 32767;
+    return (k_row_t){(int16_t)clamp(fround(st), 0, 32767), (int16_t)lim, (int16_t)-lim, (int16_t)sar};
+}
+static float largest_scale(const lin_t *l) { float m = 0; for (int i = 0; i < l->n; i++) m = maxf(m, l->s[i]); return m; }
+static void out16(k_out_t *o, const lin_t *l, int p, float unit, float smax) {
+    for (int i = 0; i < 16; i++) { o->mul[i] = (int16_t)clamp(fround(l->s[p * 16 + i] / smax * 32767), 0, 32767); o->b[i] = q16(l->b[p * 16 + i] * unit + 0.5f); }
+    o->lo = -2048; o->hi = 2047;
+}
+static float row_unit(float smax, float unit) { return smax * K_ONE * 16 * unit * (32768.0f / 32767); }
+static void add_job(void *arg, int c) {
+    apply_t *p = arg;
+    k_out_t o;
+    FOR2(j, p->l->n / 16, c) {
+        panel(p->l, j, p->tile[c]);
+        out16(&o, p->l, j, p->unit, p->smax);
+        k_add_rows(p->a, p->tile[c], p->l->k / 32, &o, p->rows, 0, p->t, p->x + j * 16, p->l->n);
+    }
+}
+static void map_job(void *arg, int c) {
+    apply_t *p = arg;
+    k_out_t o;
+    FOR2(j, p->l->n / 16, c) {
+        panel(p->l, j, p->tile[c]);
+        out16(&o, p->l, j, p->unit, p->smax);
+        k_map_rows(p->a, p->tile[c], p->l->k / 32, &o, p->rows, 1, p->t, p->h + j * 16, p->hs, p->mid);
+    }
+}
 static float scale_of(encoder_t *e, int i) { return maxf(e->calib[i], 1e-6f) / 127; }
 static void raise_to(encoder_t *e, int i, float v) { if (v > e->calib[i]) e->calib[i] = v; }
 static void tiles(encoder_t *e, int8_t **t, size_t n) { for (int c = 0; c < 2; c++) t[c] = fast(e, n); }
@@ -216,7 +247,9 @@ static void rows8_job(void *arg, int c) {
 static apply_t from_x(layer_t *L, const lin_t *l) { apply_t p = {.e = L->e, .l = l, .a = L->a, .sa = L->sa, .t = L->t, .tile = {L->tile[0], L->tile[1]}}; return p; }
 // x += l a, the rows of a with one scale
 static void add_out(layer_t *L, const lin_t *l, const int8_t *a, float sa, int t0, int t) {
-    apply_t p = {.e = L->e, .l = l, .a = a, .sa1 = sa, .t = t, .tile = {L->tile[0], L->tile[1]}, .x = L->x + (size_t)t0 * L->d, .inv = 1 / L->sx};
+    apply_t p = {.e = L->e, .l = l, .a = a, .sa1 = sa, .t = t, .tile = {L->tile[0], L->tile[1]}, .x = L->x + (size_t)t0 * L->d, .unit = 1 / L->sx, .smax = largest_scale(l)};
+    k_row_t r = row_scale(row_unit(p.smax, p.unit) * sa);
+    p.rows = &r;
     k_both(add_job, &p);
 }
 
@@ -225,19 +258,27 @@ static int feed_forward(layer_t *L, const char *a, const char *b, int slot) {
     mark_t m = mark(e);
     lin_t in = matrix(e, layer_entry(e, L->name, a)), out = matrix(e, layer_entry(e, L->name, b));
     tiles(e, L->tile, (out.k > in.k ? out.k : in.k) * 16);
+    // swoosh in the scale of h, for values in steps of 1 / unit
+    float scale = scale_of(e, slot), smax = largest_scale(&in), unit = 128;
+    while (unit > 1 && 2047 / unit * 0.92f < scale * 127 + 0.1f) unit /= 2;
+    int8_t *tab = fast(e, 4096);
+    k_row_t *rows = fast(e, L->t * sizeof *rows);
+    if (!tab || !rows || !in.n) return 0;
+    for (int i = 0; i < 4096; i++) tab[i] = swoosh8(e->swoosh[0], (i - 2048) / unit, swoosh_mul(scale));
     // as many rows at a time as fit in fast memory: the weights are unpacked again for every block
     int room = e->fast.at < e->fast.size ? (int)((e->fast.size - e->fast.at - 128) / out.k) : 0, rb = room < 64 ? 64 : room < L->t ? room : L->t;
     int8_t *h = fast(e, (size_t)rb * out.k);
     if (!in.n || !out.n || !L->tile[1] || !h) return 0;
     memset(h, 0, (size_t)rb * out.k);
     k_both(rows8_job, L);
+    for (int i = 0; i < L->t; i++) rows[i] = row_scale(row_unit(smax, unit) * L->sa[i]);
     for (int pass = !e->calibrate; pass < 2; pass++)  // the scale is that of the whole segment
         for (int t = 0; t < L->t; t += rb) {
             apply_t p = from_x(L, &in);
             p.a += (size_t)t * L->d; p.sa += t; p.t = L->t - t < rb ? L->t - t : rb;
             if (!pass) { k_both(apply_job, &p); raise_to(e, slot, maxf(p.top[0], p.top[1])); continue; }
-            p.h = h; p.hs = out.k; p.scale = scale_of(e, slot);
-            k_both(apply_job, &p);
+            p.h = h; p.hs = out.k; p.scale = scale_of(e, slot); p.rows = rows + t; p.mid = tab + 2048; p.unit = unit; p.smax = smax;
+            k_both(map_job, &p);
             add_out(L, &out, h, p.scale, t, p.t);
         }
     release(e, m);

@@ -12,6 +12,14 @@
 
 // 16 sums over k32 * 32 steps p of a[p] * w[p * 16 + lane]
 void k_panel(const int8_t *a, const int8_t *w, int32_t *out, int k32);
+// t rows of a (k32 * 32 apart) times a panel, in 16 bits: v = sat(clamp((sum + 20 >> 4) * st >> 15, nlim, lim) * mul >> sar + b)
+// (20: what the two shifts lose on average)
+typedef struct { int16_t st, lim, nlim, sar; } k_row_t;                 // of a row; rows are rstep apart
+typedef struct { _Alignas(16) int16_t mul[16], b[16]; int16_t lo, hi, tmp[38]; } k_out_t;  // of a panel; lo, hi: -2048, 2047
+// x = sat(x + v), xs values from row to row
+void k_add_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int rstep, int t, int16_t *x, int xs);
+// h = mid[clamp(v, lo, hi)]
+void k_map_rows(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int rstep, int t, int8_t *h, int hs, const int8_t *mid);
 // 16 sums over taps u of x[u * stride + lane] * w[u * 16 + lane]
 void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int taps, int stride);
 // the same for a 7 x 7 patch: rows of taps x[u * stride + lane], the next row at x + row

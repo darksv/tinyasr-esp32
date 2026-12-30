@@ -213,3 +213,150 @@ pie_round8:
 .Lround_end:
     retw
     .size pie_round8, . - pie_round8
+
+// ---- a row times a panel, scaled to 16 bits (kernels.h, k_out_t: mul at 0, b at 32, lo 64, hi 66, tmp from 68)
+// The sums >> 4 of 8 lanes (160 bits at a8 + in) as int16 at a8 + out.
+.macro lanes16 in, out
+    l32i a10, a8, \in
+    l32i a11, a8, \in + 4
+    l32i a12, a8, \in + 8
+    ssai 24
+    src a13, a11, a10
+    slli a14, a10, 12
+    ssai 16
+    src a13, a13, a14
+    slli a14, a11, 4
+    src a14, a12, a14
+    s32i a13, a8, \out
+    s32i a14, a8, \out + 4
+    l32i a10, a8, \in + 12
+    l32i a11, a8, \in + 16
+    ssai 20
+    src a13, a10, a12
+    ssai 28
+    src a14, a11, a10
+    slli a13, a13, 16
+    slli a14, a14, 16
+    extui a10, a10, 8, 16
+    extui a11, a11, 16, 16
+    ssai 16
+    src a13, a10, a13
+    src a14, a11, a14
+    s32i a13, a8, \out + 8
+    s32i a14, a8, \out + 12
+.endm
+// a2 a, a3 w, a4 k32, a5 k_out_t, a6 k_row_t: the 16 values in q0, q1. Spoils a2, a3, a5, a6, a8 to a14.
+// QACC with 20 in every lane
+    .section .dram1.qacc20, "aw"
+    .align 16
+qacc20:
+    .word 0x1400014, 0x40001400, 0x140001, 0x14000140, 0x14000, 0x0, 0x0, 0x0
+    .word 0x1400014, 0x40001400, 0x140001, 0x14000140, 0x14000, 0x0, 0x0, 0x0
+    .text
+.macro row16 name
+    movi a9, qacc20
+    ee.ld.qacc_l.l.128.ip a9, 16
+    ee.ld.qacc_l.h.32.ip a9, 16
+    ee.ld.qacc_h.l.128.ip a9, 16
+    ee.ld.qacc_h.h.32.ip a9, 0
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a3, 16
+    ee.vld.128.ip q4, a2, 16
+    ee.vld.128.ip q5, a2, 16
+    loopnez a4, .L\name\()_sum
+    .irp s, 0, 2, 4, 6, 8, 10, 12, 14
+    ee.vsmulas.s8.qacc.ld.incp q0, a3, q0, q4, \s
+    ee.vsmulas.s8.qacc.ld.incp q1, a3, q1, q4, \s + 1
+    .endr
+    ee.vld.128.ip q4, a2, 16
+    .irp s, 0, 2, 4, 6, 8, 10, 12, 14
+    ee.vsmulas.s8.qacc.ld.incp q0, a3, q0, q5, \s
+    ee.vsmulas.s8.qacc.ld.incp q1, a3, q1, q5, \s + 1
+    .endr
+    ee.vld.128.ip q5, a2, 16
+.L\name\()_sum:
+    addi a8, a5, 80
+    mov a9, a8
+    ee.st.qacc_l.l.128.ip a9, 16
+    ee.st.qacc_l.h.32.ip a9, 16
+    ee.st.qacc_h.l.128.ip a9, 16
+    ee.st.qacc_h.h.32.ip a9, 4
+    lanes16 0, 0
+    lanes16 32, 16
+    ee.vld.128.ip q0, a8, 16
+    ee.vld.128.ip q1, a8, 16
+    ee.vldbc.16.ip q5, a6, 2
+    ssai 15
+    ee.vmul.s16 q0, q0, q5
+    ee.vmul.s16 q1, q1, q5
+    ee.vld.128.ip q2, a5, 16
+    ee.vld.128.ip q3, a5, 16
+    ee.vldbc.16.ip q6, a6, 2
+    ee.vldbc.16.ip q7, a6, 2
+    l16ui a9, a6, 0
+    ee.vmin.s16 q0, q0, q6
+    ee.vmin.s16 q1, q1, q6
+    ee.vmax.s16 q0, q0, q7
+    ee.vmax.s16 q1, q1, q7
+    wsr.sar a9
+    ee.vmul.s16 q0, q0, q2
+    ee.vmul.s16 q1, q1, q3
+    ee.vld.128.ip q2, a5, 16
+    ee.vld.128.ip q3, a5, 16
+    ee.vadds.s16 q0, q0, q2
+    ee.vadds.s16 q1, q1, q3
+.endm
+// void pie_add_row(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int16_t *x)
+    .align 4
+    .global pie_add_row
+    .type pie_add_row, @function
+pie_add_row:
+    entry a1, 32
+    row16 add
+    mov a8, a7
+    ee.vld.128.ip q2, a7, 16
+    ee.vld.128.ip q3, a7, 16
+    ee.vadds.s16 q0, q0, q2
+    ee.vadds.s16 q1, q1, q3
+    ee.vst.128.ip q0, a8, 16
+    ee.vst.128.ip q1, a8, 16
+    retw
+    .size pie_add_row, . - pie_add_row
+// void pie_map_row(const int8_t *a, const int8_t *w, int k32, k_out_t *o, const k_row_t *r, int8_t *h, const int8_t *mid)
+    .align 4
+    .global pie_map_row
+    .type pie_map_row, @function
+pie_map_row:
+    entry a1, 32
+    row16 map
+    ee.vldbc.16.ip q2, a5, 2
+    ee.vldbc.16.ip q3, a5, 2
+    ee.vmax.s16 q0, q0, q2
+    ee.vmax.s16 q1, q1, q2
+    ee.vmin.s16 q0, q0, q3
+    ee.vmin.s16 q1, q1, q3
+    addi a5, a5, 12
+    mov a9, a5
+    ee.vst.128.ip q0, a9, 16
+    ee.vst.128.ip q1, a9, 16
+    l32i a6, a1, 32
+    .irp i, 0, 4, 8, 12
+    l16si a8, a5, \i * 2
+    l16si a9, a5, \i * 2 + 2
+    l16si a10, a5, \i * 2 + 4
+    l16si a11, a5, \i * 2 + 6
+    add a8, a8, a6
+    add a9, a9, a6
+    add a10, a10, a6
+    add a11, a11, a6
+    l8ui a8, a8, 0
+    l8ui a9, a9, 0
+    l8ui a10, a10, 0
+    l8ui a11, a11, 0
+    s8i a8, a7, \i
+    s8i a9, a7, \i + 1
+    s8i a10, a7, \i + 2
+    s8i a11, a7, \i + 3
+    .endr
+    retw
+    .size pie_map_row, . - pie_map_row
