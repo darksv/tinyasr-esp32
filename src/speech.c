@@ -227,7 +227,8 @@ void speech_push(speech_t *s, const int16_t *x) {
 }
 #define SECONDS(s) ((int)((s) * 16000 / CHUNK))
 // The next piece, from *a to *b. A piece ends in a pause; it is not worth starting for less than 4 s unless the pause is
-// long (reading the weights costs over a second whatever the length).
+// long (reading the weights costs about 2 s whatever the length). Behind schedule, pieces are as long as they may be;
+// speech without a pause is cut after 10 s.
 static int next_piece(speech_t *s, int finish, uint32_t *a, uint32_t *b) {
     uint32_t n = s->head, keep = s->chunks - SECONDS(1);
     if (n - s->from > keep) s->from = n - keep;  // too slow: the oldest audio is lost
@@ -239,6 +240,7 @@ static int next_piece(speech_t *s, int finish, uint32_t *a, uint32_t *b) {
     uint32_t end = *a + s->longest, cut = 0;
     int quiet = 0;
     for (; f < n && f < end; f++) {
+        if (!cut && f == *a + SECONDS(10)) { end = f; break; }
         quiet = SPEECH(f) ? 0 : quiet + 1;
         if (quiet == SECONDS(0.5)) cut = f + 1;
         if (quiet >= SECONDS(1.3)) { *b = cut; return 1; }

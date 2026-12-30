@@ -6,6 +6,7 @@
 //! host compare IMAGE SECONDS PCM                the text with both, and the difference of the encoder outputs
 //! host modules IMAGE PCM                        the error of each module alone, starting from the original's state
 //! host live IMAGE SECONDS PCM                    the text as on the board: its own features, VAD, pieces and decoder
+//!                                               (environment BEHIND=chunks: a board that late)
 //! host dump IMAGE PCM OUT                       features and encoder output of the first piece, for the test on the board
 //! The model files are read from ../models.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -19,7 +20,7 @@ const SLOW: usize = 64 << 20;
 struct Arena { p: *mut u8, size: usize, at: usize, peak: usize }
 #[repr(C)]
 struct Encoder {
-    dir: *const u8, entries: i32, fast: Arena, slow: Arena, calib: [f32; CALIB], block: i32, calibrate: i32,
+    dir: *const u8, entries: i32, hash: [u32; 560], fast: Arena, slow: Arena, calib: [f32; CALIB], block: i32, calibrate: i32,
     tanh: [f32; 1025], sigm: [f32; 1025], swoosh: [[i16; 4096]; 2], e8: [u8; 641], e16: [u16; 641],
 }
 unsafe impl Send for Encoder {}

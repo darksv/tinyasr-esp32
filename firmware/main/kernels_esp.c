@@ -2,6 +2,7 @@
 #include "kernels.h"
 #include "esp_partition.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -67,6 +68,7 @@ void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups) {
 }
 void k_huffman(k_huff_t *s, uint8_t *out, const uint16_t *tab, int words) { huff_decode(s, out, tab, words); }
 
+int k_remaps, k_remap_us;
 const uint8_t *k_image(uint32_t off, uint32_t len) {
     enum { WINDOW = 2 << 20 };
     static const esp_partition_t *part;
@@ -75,10 +77,12 @@ const uint8_t *k_image(uint32_t off, uint32_t len) {
     static uint32_t from, to;
     if (base && off >= from && off + len <= to) return base + (off - from);
     if (!part) part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "model");
+    int64_t t0 = esp_timer_get_time();
     if (base) esp_partition_munmap(handle);
     from = off & ~0xffffu;
     to = from + WINDOW > part->size ? part->size : from + WINDOW;
     ESP_ERROR_CHECK(esp_partition_mmap(part, from, to - from, ESP_PARTITION_MMAP_DATA, (const void **)&base, &handle));
+    k_remaps++; k_remap_us += (int)(esp_timer_get_time() - t0);
     return base + (off - from);
 }
 

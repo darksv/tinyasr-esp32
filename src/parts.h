@@ -59,7 +59,7 @@ static const entry_t *find(encoder_t *e, const char *name) {
     uint32_t h = 2166136261u;
     for (const char *c = name; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
     const entry_t *t = e->dir;
-    for (int i = 0; i < e->entries; i++) if (t[i].hash == h) return t + i;
+    for (int i = 0; i < e->entries; i++) if (e->hash[i] == h) return t + i;
     return NULL;
 }
 static const entry_t *layer_entry(encoder_t *e, const char *layer, const char *name) {

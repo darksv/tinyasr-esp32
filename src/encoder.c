@@ -621,7 +621,8 @@ static void encode_positions(int8_t *pe, int t) {  // CompactRelPositionalEncodi
     float cl = sqrtf(48), ls = 48 / (2 * 3.14159265f);
     for (int n = 0; n < 2 * t - 1; n++, pe += 64) {
         float v = (float)(n - (t - 1)), xc = cl * (v < 0 ? -1.0f : 1.0f) * (logf(fabsf(v) + cl) - logf(cl)), a = atanf(xc / ls);
-        for (int f = 0; f < 24; f++) { pe[2 * f] = q8(127 * cosf(a * (f + 1))); pe[2 * f + 1] = q8(127 * sinf(a * (f + 1))); }
+        float c = cosf(a), s = sinf(a), re = c, im = s;
+        for (int f = 0; f < 24; f++) { pe[2 * f] = q8(127 * re); pe[2 * f + 1] = q8(127 * im); float r = re * c - im * s; im = re * s + im * c; re = r; }
         pe[47] = 127;
         memset(pe + 48, 0, 16);
     }
@@ -712,6 +713,8 @@ const char *encoder_init(encoder_t *e, void *pf, size_t nf, void *ps, size_t ns)
     size_t nd = (e->entries * sizeof(entry_t) + 63) & ~(size_t)63;
     if (nd > ns) return "too little memory";
     e->dir = memcpy(ps, k_image(16, (uint32_t)nd), e->entries * sizeof(entry_t));
+    if (e->entries > ENC_ENTRIES) return "too many entries";
+    for (int i = 0; i < e->entries; i++) e->hash[i] = ((const entry_t *)e->dir)[i].hash;
     ps = (uint8_t *)ps + nd; ns -= nd;
     e->block = 128;
     e->fast.p = pf; e->fast.size = nf; e->slow.p = ps; e->slow.size = ns;

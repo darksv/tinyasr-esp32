@@ -6,11 +6,12 @@
 
 typedef struct { uint8_t *p; size_t size, at, peak; } arena_t;  // 64-byte aligned; peak counts what did not fit, too
 
-enum { ENC_LAYERS = 15, ENC_SLOTS = 8, ENC_FRONT = 5, ENC_CALIB = 1 + ENC_FRONT + ENC_LAYERS * ENC_SLOTS };
+enum { ENC_LAYERS = 15, ENC_SLOTS = 8, ENC_FRONT = 5, ENC_ENTRIES = 560, ENC_CALIB = 1 + ENC_FRONT + ENC_LAYERS * ENC_SLOTS };
 
 typedef struct {
     const void *dir;          // the image's directory, copied to PSRAM
     int entries;
+    uint32_t hash[ENC_ENTRIES]; // of the entries' names: found without reading slow memory
     arena_t fast, slow;       // internal SRAM (falls back to slow), PSRAM
     float calib[ENC_CALIB];   // largest absolute values: residual state, front end, then ENC_SLOTS per layer
     int block;                // rows of the front end computed at a time
