@@ -5,6 +5,7 @@
 //! host text IMAGE|original SECONDS PCM          the text, with pieces of at most SECONDS
 //! host compare IMAGE SECONDS PCM                the text with both, and the difference of the encoder outputs
 //! host modules IMAGE PCM                        the error of each module alone, starting from the original's state
+//! host live IMAGE SECONDS PCM                    the text as on the board: its own features, VAD, pieces and decoder
 //! host dump IMAGE PCM OUT                       features and encoder output of the first piece, for the test on the board
 //! The model files are read from ../models.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -26,6 +27,7 @@ unsafe extern "C" {
     fn encoder_init(e: *mut Encoder, fast: *mut u8, nf: usize, slow: *mut u8, ns: usize) -> *const std::ffi::c_char;
     fn encoder_run(e: *mut Encoder, feats: *const f32, t: i32, out: *mut f32) -> i32;
     fn encoder_crc(e: *mut Encoder, i: i32, hash: *mut u32, crc: *mut u32) -> i32;
+    fn live_run(x: *const i16, n: i32, longest: i32, out: *mut u8, size: i32) -> i32;
     static k_sums: u64;
     static k_saturated: u64;
     static mut k_wide: i32;
@@ -185,6 +187,13 @@ fn main() {
             *DUMP.lock().unwrap() = Some(out.into());
             tinyasr::HOOK.set(hook).ok();
             text(&model(), &pcm(file));
+        }
+        ["live", image, seconds, file] => {
+            load(image);
+            let x: Vec<i16> = std::fs::read(file).expect("pcm").chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
+            let mut out = vec![0u8; 1 << 16];
+            let n = unsafe { live_run(x.as_ptr(), x.len() as i32, (seconds.parse::<f32>().unwrap() * 31.25) as i32, out.as_mut_ptr(), out.len() as i32) };
+            println!("{}", String::from_utf8_lossy(&out[..n as usize]).trim());
         }
         ["modules", image, file] => {
             load(image);

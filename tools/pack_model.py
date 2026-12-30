@@ -199,16 +199,71 @@ enc_end = len(blob); shared, size = cfg['shared'], cfg['lang_size']; own = set(t
 theirs = {c for i in range(cfg['n_langs']) for c in text[f'lang.{i}.own']}-own
 ids = list(range(shared+size))+(list(range(shared+li*size, shared+(li+1)*size)) if li else [])
 ids = [i for i in ids if not theirs & set(pieces[i])]
-for k in T:
-    if k in used or k.startswith(('encoder', 'lang_embed')): continue
-    d, q, s, bits = T[k]
-    if bits == 0: floats('d.'+k, q[ids] if d == [cfg['vocab']] else q); continue
-    if bits == 4: floats('d.'+k, table(k, li, d[1])); continue
-    q = q[:, :int(np.prod(d[1:]))]
-    if d[0] == cfg['vocab']: q, s = q[ids], s[ids]
-    entry('d.'+k, ROW8, q.shape[0], q.shape[1], put(q.tobytes(), 16), 0, 0, put(half(s)))
+def rows8(name, k, b=None, rows=None):
+    d, q, s, bits = take(k); q = q[:, :d[1]]; s = s[:, 0]; assert bits == 8
+    if rows: q, s = q[rows], s[rows]
+    lin8(name, q, s, b)
+rows8('dec.enc', 'joiner.encoder_proj.weight', bias('joiner.encoder_proj')); rows8('dec.dec', 'joiner.decoder_proj.weight', bias('joiner.decoder_proj'))
+rows8('dec.out', 'joiner.output_linear.weight', bias('joiner.output_linear')[ids], ids); rows8('dec.dur', 'joiner.duration_linear.weight', bias('joiner.duration_linear'))
+rows8('dec.ih', 'decoder.lstm.weight_ih_l0', take('decoder.lstm.bias_ih_l0')[1]+take('decoder.lstm.bias_hh_l0')[1]); rows8('dec.hh', 'decoder.lstm.weight_hh_l0')
+rows8('dec.proj', 'decoder.lstm_proj.weight'); floats('dec.gate', take('decoder.lstm_gate_m.g')[1], True)
+_, q, s, _ = take('decoder.conv.weight'); floats('dec.conv', q[:, :8]*s); floats('dec.lang', table('lang_dec.weight', li, 512))
+_, q, s, _ = take('decoder.embedding.weight'); entry('dec.emb', ROW8, len(ids), 512, put(q[ids].tobytes(), 16), 0, 0, put(half(s[ids])))
+left = [k for k in T if k not in used]; assert not [k for k in left if not k.startswith(('encoder', 'lang_embed'))], left
 t = b''.join(bytes([len(pieces[i].encode())])+pieces[i].encode() for i in ids); entry('pieces', BYTES, len(ids), 1, put(t))
 sizes['decoder'] = len(blob)-enc_end
+
+# ---- Silero VAD (16 kHz): the STFT is an FFT here, the rest int8
+def onnx_tensors(b):
+    out = {}
+    def fields(b):
+        p = 0
+        def var():
+            nonlocal p
+            v = s = 0
+            while True:
+                c = b[p]; p += 1; v |= (c & 127) << s; s += 7
+                if c < 128: return v
+        while p < len(b):
+            t = var(); f, w = t >> 3, t & 7
+            if w == 0: yield f, var()
+            elif w == 2: n = var(); yield f, b[p:p+n]; p += n
+            else: n = {1: 8, 5: 4}[w]; yield f, b[p:p+n]; p += n
+    def tensor(b, name=''):
+        raw = b''; kind = 0
+        for f, v in fields(b):
+            if f == 2: kind = v
+            elif f == 8: name = v.decode()
+            elif f in (4, 9): raw += v
+        if kind == 1: out[name] = np.frombuffer(raw, '<f4')
+    def graph(b):
+        for f, v in fields(b):
+            if f == 5: tensor(v)
+            elif f == 1:
+                name = ''; at = []
+                for g, w in fields(v):
+                    if g == 2: name = w.decode()
+                    elif g == 5: at.append(w)
+                for a in at:
+                    for g, w in fields(a):
+                        if g == 5: tensor(w, name)
+                        elif g == 6: graph(w)
+    for f, v in fields(b):
+        if f == 7: graph(v)
+    return out
+import os
+V = onnx_tensors(open(os.path.join(os.path.dirname(SRC) or '.', 'silero_vad.onnx'), 'rb').read()); start = len(blob)
+pre = next(k for k in V if k.endswith('stft.forward_basis_buffer') and len(V[k]) == 258*256)[:-len('stft.forward_basis_buffer')]
+v = lambda k, *d: V[pre+k].reshape(d)
+basis = v('stft.forward_basis_buffer', 258, 256); w = basis[0]; ph = 2*np.pi*np.outer(np.arange(129), np.arange(256))/256
+assert abs(basis[:129]-w*np.cos(ph)).max() < 1e-4 and abs(abs(basis[129:])-abs(w*np.sin(ph))).max() < 1e-4
+floats('vad.win', w, True)
+def vlin(name, a, b=None):
+    s = np.maximum(abs(a).max(1), 1e-9)/127; lin8(name, np.rint(a/s[:, None]).astype(np.int8), s, b)
+for i, (ci, co) in enumerate(((129, 128), (128, 64), (64, 64), (64, 128))):  # inputs in the order [tap][channel]
+    vlin(f'vad.c{i}', v(f'encoder.{i}.reparam_conv.weight', co, ci, 3).transpose(0, 2, 1).reshape(co, -1), v(f'encoder.{i}.reparam_conv.bias', co))
+vlin('vad.ih', v('decoder.rnn.weight_ih', 512, 128), v('decoder.rnn.bias_ih', 512)+v('decoder.rnn.bias_hh', 512)); vlin('vad.hh', v('decoder.rnn.weight_hh', 512, 128))
+floats('vad.out', np.append(v('decoder.decoder.2.weight', 128), v('decoder.decoder.2.bias', 1)), True); sizes['VAD'] = len(blob)-start
 
 missing = [k for k in T if k not in used and k.startswith('encoder')]; assert not missing, missing[:5]
 assert len({e[0] for e in entries}) == len(entries)
