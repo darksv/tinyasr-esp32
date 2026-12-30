@@ -5,6 +5,7 @@
 //! host text IMAGE|original SECONDS PCM          the text, with pieces of at most SECONDS
 //! host compare IMAGE SECONDS PCM                the text with both, and the difference of the encoder outputs
 //! host modules IMAGE PCM                        the error of each module alone, starting from the original's state
+//! host dump IMAGE PCM OUT                       features and encoder output of the first piece, for the test on the board
 //! The model files are read from ../models.
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -17,23 +18,25 @@ const SLOW: usize = 64 << 20;
 struct Arena { p: *mut u8, size: usize, at: usize, peak: usize }
 #[repr(C)]
 struct Encoder {
-    image: *const u8, fast: Arena, slow: Arena, calib: [f32; CALIB], block: i32, calibrate: i32,
+    dir: *const u8, entries: i32, fast: Arena, slow: Arena, calib: [f32; CALIB], block: i32, calibrate: i32,
     tanh: [f32; 1025], sigm: [f32; 1025], swoosh: [[i16; 4096]; 2], e8: [u8; 641], e16: [u16; 641],
 }
 unsafe impl Send for Encoder {}
 unsafe extern "C" {
-    fn encoder_init(e: *mut Encoder, image: *const u8, fast: *mut u8, nf: usize, slow: *mut u8, ns: usize) -> *const std::ffi::c_char;
+    fn encoder_init(e: *mut Encoder, fast: *mut u8, nf: usize, slow: *mut u8, ns: usize) -> *const std::ffi::c_char;
     fn encoder_run(e: *mut Encoder, feats: *const f32, t: i32, out: *mut f32) -> i32;
     fn encoder_crc(e: *mut Encoder, i: i32, hash: *mut u32, crc: *mut u32) -> i32;
     static k_sums: u64;
     static k_saturated: u64;
     static mut k_wide: i32;
+    static mut k_image_base: *const u8;
     static mut encoder_front: Option<unsafe extern "C" fn(i32, *mut i8, *mut i8, i32, i32, *const f32, f32)>;
     static mut encoder_trace: Option<unsafe extern "C" fn(*mut i16, i32, f32)>;
 }
 
 static ENC: OnceLock<Mutex<Box<Encoder>>> = OnceLock::new();
 static SIGNAL: Mutex<Vec<(f64, f64, usize)>> = Mutex::new(Vec::new());
+static DUMP: Mutex<Option<String>> = Mutex::new(None);
 static COMPARE: AtomicU64 = AtomicU64::new(0);
 
 /// Memory that stays, aligned to 64 bytes.
@@ -46,8 +49,9 @@ fn load(path: &str) {
     let p = aligned(b.len());
     unsafe {
         p.copy_from_nonoverlapping(b.as_ptr(), b.len());
+        k_image_base = p;
         let mut e: Box<Encoder> = Box::new(std::mem::zeroed());
-        let err = encoder_init(&mut *e, p, aligned(FAST), FAST, aligned(SLOW), SLOW);
+        let err = encoder_init(&mut *e, aligned(FAST), FAST, aligned(SLOW), SLOW);
         assert!(err.is_null(), "{:?}", std::ffi::CStr::from_ptr(err));
         ENC.set(Mutex::new(e)).ok().unwrap();
     }
@@ -58,6 +62,11 @@ fn hook(feats: &[f32], t: usize, original: &dyn Fn() -> (Vec<f32>, usize)) -> (V
     let n = unsafe { encoder_run(&mut **ENC.get().unwrap().lock().unwrap(), feats.as_ptr(), t as i32, out.as_mut_ptr()) } as usize;
     assert!(n > 0, "the encoder ran out of memory for {t} feature rows");
     out.truncate(n * 512);
+    if let Some(p) = DUMP.lock().unwrap().take() {
+        let mut b: Vec<u8> = [t as i32, n as i32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        b.extend(feats[..t * 80].iter().chain(&out).flat_map(|v| v.to_le_bytes()));
+        std::fs::write(p, b).unwrap();
+    }
     if COMPARE.load(Relaxed) != 0 {
         let (r, rn) = original();
         assert_eq!(n, rn);
@@ -169,6 +178,13 @@ fn main() {
             std::fs::write(out, e.calib.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
             println!("state {:.1}, front end {:.2?}\nlayers (ff1 ff2 ff3 nonlinear sa1 sa2 conv1 conv2):", e.calib[0], &e.calib[1..5]);
             e.calib[5..].chunks(8).for_each(|c| println!("{c:6.2?}"));
+        }
+        ["dump", image, file, out] => {
+            load(image);
+            tinyasr::LONGEST.store(10, Relaxed);
+            *DUMP.lock().unwrap() = Some(out.into());
+            tinyasr::HOOK.set(hook).ok();
+            text(&model(), &pcm(file));
         }
         ["modules", image, file] => {
             load(image);

@@ -49,4 +49,6 @@ void k_huffman(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words)
         if (n >= 32) { acc = acc >> 32 | (uint64_t)*in++ << 32; n -= 32; }
     }
 }
+const uint8_t *k_image_base;
+const uint8_t *k_image(uint32_t off, uint32_t len) { (void)len; return k_image_base + off; }
 void k_both(void (*f)(void *, int), void *arg) { f(arg, 0); f(arg, 1); }

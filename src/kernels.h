@@ -18,5 +18,8 @@ void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int taps, int s
 void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups);
 // words * 4 bytes of two int4 codes; tab[next 12 bits] = byte | bits used << 8
 void k_huffman(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words);
+// len bytes of the model image from off. Good until a call for a place more than 1 MB away (on the board the image is
+// seen through a window that moves). One core at a time.
+const uint8_t *k_image(uint32_t off, uint32_t len);
 // f(arg, 0) and f(arg, 1), one per core
 void k_both(void (*f)(void *arg, int core), void *arg);

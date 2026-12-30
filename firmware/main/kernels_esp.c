@@ -1,0 +1,66 @@
+// kernels.h on the ESP32-S3: PIE assembly (pie.S), a worker on the second core, the model partition through a window.
+#include "kernels.h"
+#include "esp_partition.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+void pie_panel(const int8_t *a, const int8_t *w, void *acc, int k32);
+void pie_depthwise(const int8_t *x, const int8_t *w, void *acc, int taps, int stride);
+void pie_unpack_panel(const uint8_t *src, int8_t *dst, const int8_t *f, int groups, const int8_t *consts);
+void huff_decode(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words);
+
+// The 16 lanes of a stored QACC (20 bits each), times 4096.
+static inline __attribute__((always_inline)) void lanes(const uint32_t *w, int32_t *o) {
+    for (int h = 0; h < 2; h++, w += 8, o += 8) {
+        uint32_t a = w[0], b = w[1], c = w[2], d = w[3], e = w[4];
+        o[0] = a << 12; o[1] = (b << 24) | ((a >> 20) << 12); o[2] = (b << 4) & ~4095u; o[3] = (c << 16) | ((b >> 28) << 12);
+        o[4] = (d << 28) | ((c >> 16) << 12); o[5] = (d << 8) & ~4095u; o[6] = (e << 20) | ((d >> 24) << 12); o[7] = e & ~4095u;
+    }
+}
+IRAM_ATTR void k_panel(const int8_t *a, const int8_t *w, int32_t *out, int k32) {
+    uint32_t acc[16] __attribute__((aligned(16)));
+    pie_panel(a, w, acc, k32);
+    lanes(acc, out);
+}
+IRAM_ATTR void k_depthwise(const int8_t *x, const int8_t *w, int32_t *out, int taps, int stride) {
+    uint32_t acc[16] __attribute__((aligned(16)));
+    pie_depthwise(x, w, acc, taps, stride);
+    lanes(acc, out);
+}
+void k_unpack(const uint8_t *src, int8_t *dst, const int8_t *f, int groups) {
+    static const int8_t consts[4] = {8, 0x0f, (int8_t)0xf0, (int8_t)0x80};
+    pie_unpack_panel(src, dst, f, groups, consts);
+}
+void k_huffman(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words) { huff_decode(in, out, tab, words); }
+
+const uint8_t *k_image(uint32_t off, uint32_t len) {
+    enum { WINDOW = 2 << 20 };
+    static const esp_partition_t *part;
+    static esp_partition_mmap_handle_t handle;
+    static const uint8_t *base;
+    static uint32_t from, to;
+    if (base && off >= from && off + len <= to) return base + (off - from);
+    if (!part) part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "model");
+    if (base) esp_partition_munmap(handle);
+    from = off & ~0xffffu;
+    to = from + WINDOW > part->size ? part->size : from + WINDOW;
+    ESP_ERROR_CHECK(esp_partition_mmap(part, from, to - from, ESP_PARTITION_MMAP_DATA, (const void **)&base, &handle));
+    return base + (off - from);
+}
+
+static struct { void (*f)(void *, int); void *arg; SemaphoreHandle_t go, done; } job;
+static void worker(void *x) {
+    for (;;) { xSemaphoreTake(job.go, portMAX_DELAY); job.f(job.arg, 1); xSemaphoreGive(job.done); }
+}
+void k_both(void (*f)(void *, int), void *arg) {
+    if (!job.go) {
+        job.go = xSemaphoreCreateBinary(); job.done = xSemaphoreCreateBinary();
+        xTaskCreatePinnedToCore(worker, "core1", 6144, NULL, 5, NULL, 1);
+    }
+    job.f = f; job.arg = arg;
+    xSemaphoreGive(job.go);
+    f(arg, 0);
+    xSemaphoreTake(job.done, portMAX_DELAY);
+}

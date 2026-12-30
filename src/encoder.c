@@ -49,8 +49,8 @@ static float f16(uint16_t h) {
 static const entry_t *find(encoder_t *e, const char *name) {
     uint32_t h = 2166136261u;
     for (const char *c = name; *c; c++) h = (h ^ (uint8_t)*c) * 16777619u;
-    const entry_t *t = (const entry_t *)(e->image + 16);
-    for (uint32_t i = 0; i < ((const uint32_t *)e->image)[1]; i++) if (t[i].hash == h) return t + i;
+    const entry_t *t = e->dir;
+    for (int i = 0; i < e->entries; i++) if (t[i].hash == h) return t + i;
     return NULL;
 }
 static const entry_t *layer_entry(encoder_t *e, const char *layer, const char *name) {
@@ -58,15 +58,15 @@ static const entry_t *layer_entry(encoder_t *e, const char *layer, const char *n
     snprintf(s, sizeof s, "%s.%s", layer, name);
     return find(e, s);
 }
-static void halves(encoder_t *e, uint32_t off, float *out, int n) {
-    const uint16_t *h = (const uint16_t *)(e->image + off);
+static void halves(uint32_t off, float *out, int n) {
+    const uint16_t *h = (const uint16_t *)k_image(off, n * 2);
     for (int i = 0; i < n; i++) out[i] = off ? f16(h[i]) : 0;
 }
 static float *floats(encoder_t *e, const entry_t *t) {
     float *out = t ? fast(e, t->n * 4) : NULL;
     if (!out) return NULL;
-    if (t->k == 4) memcpy(out, e->image + t->off, t->n * 4);
-    else halves(e, t->off, out, t->n);
+    if (t->k == 4) memcpy(out, k_image(t->off, t->n * 4), t->n * 4);
+    else halves(t->off, out, t->n);
     return out;
 }
 
@@ -81,7 +81,7 @@ static uint8_t *codes(encoder_t *e, const entry_t *t) {
     mark_t m = mark(e);
     uint16_t *tab = fast(e, 8192);
     if (!out || !tab) return NULL;
-    const uint8_t *src = e->image + t->off;
+    const uint8_t *src = k_image(t->off, (t->f ? t->f : t->s) - t->off);
     int len[16], code = 0, first[16];
     for (int i = 0; i < 16; i++) len[i] = src[i / 2] >> (i & 1) * 4 & 15;
     for (int l = 1; l <= 6; l++, code <<= 1)
@@ -95,7 +95,7 @@ static uint8_t *codes(encoder_t *e, const entry_t *t) {
         int l = len[i] + len[j];
         for (int v = first[i] | first[j] << len[i]; v < 4096; v += 1 << l) tab[v] = (uint16_t)(i | j << 4 | l << 8);
     }
-    huff_t h = {{(const uint32_t *)(src + 8), (const uint32_t *)(t->off2 ? e->image + t->off2 : src + 8)}, {out, out + cut}, {(int)(cut / 4), (int)((bytes - cut) / 4)}, tab};
+    huff_t h = {{(const uint32_t *)(src + 8), (const uint32_t *)(t->off2 ? src + (t->off2 - t->off) : src + 8)}, {out, out + cut}, {(int)(cut / 4), (int)((bytes - cut) / 4)}, tab};
     k_both(huff_job, &h);
     release(e, m);
     return out;
@@ -105,12 +105,14 @@ static lin_t matrix(encoder_t *e, const entry_t *t) {
     if (!t) return l;
     l.kind = t->kind; l.n = t->n; l.k = t->k;
     float *s = fast(e, t->n * 4), *b = fast(e, t->n * 4);
-    l.w = t->kind == LIN4 ? codes(e, t) : e->image + t->off;
-    if (!s || !b || !l.w) { l.n = 0; return l; }
-    halves(e, t->s, s, t->n);
-    halves(e, t->b, b, t->n);
+    int8_t *f = t->kind == LIN4 ? fast(e, t->n * t->k / 64) : NULL;
+    l.w = f ? codes(e, t) : k_image(t->off, t->n * t->k);
+    if (!s || !b || !l.w || (!f && t->kind == LIN4)) { l.n = 0; return l; }
+    if (f) memcpy(f, k_image(t->f, t->n * t->k / 64), t->n * t->k / 64);
+    halves(t->s, s, t->n);
+    halves(t->b, b, t->n);
     for (int i = 0; i < l.n; i++) s[i] /= K_ONE;
-    l.f = (const int8_t *)e->image + t->f; l.s = s; l.b = b;
+    l.f = f; l.s = s; l.b = b;
     return l;
 }
 // The int8 weights of a panel of 16 outputs, in SRAM.
@@ -417,8 +419,8 @@ static void depthwise_job(void *arg, int c) {
     }
 }
 // Row r of a RAW4 tensor as floats.
-static void row4(encoder_t *e, const entry_t *t, const uint8_t *q, int r, int n, float *out) {
-    const uint16_t *s = (const uint16_t *)(e->image + t->s) + (size_t)r * (t->k / 64);
+static void row4(const entry_t *t, const uint8_t *q, int r, int n, float *out) {
+    const uint16_t *s = (const uint16_t *)k_image(t->s, t->n * t->k / 32) + (size_t)r * (t->k / 64);
     size_t at = (size_t)r * t->k;
     for (int i = 0; i < n; i++, at++) out[i] = ((at & 1 ? q[at / 2] >> 4 : q[at / 2] & 15) - 8) * f16(s[i / 64]);
 }
@@ -456,11 +458,11 @@ static int convolution(layer_t *L, int n) {
     L->dwb = floats(e, bc); L->chb = floats(e, bh);
     const uint8_t *qc = codes(e, ec), *qh = codes(e, eh), *qe = codes(e, ee);
     if (!qe) return 0;
-    for (int r = 0; r < 2; r++) row4(e, ee, qe, r, d * k, L->edge + (size_t)r * d * k);
+    for (int r = 0; r < 2; r++) row4(ee, qe, r, d * k, L->edge + (size_t)r * d * k);
     for (int c = 0; c < d; c++) {
         float w[64], w2[64];
         size_t at = (size_t)(c / 16) * k * 16 + c % 16;
-        row4(e, eh, qh, c, k, w); row4(e, ec, qc, c, half, w2);
+        row4(eh, qh, c, k, w); row4(ec, qc, c, half, w2);
         kernel8(w, k, L->chunk + at, L->chs + c, L->gs[c]);
         for (int u = 0; u < half; u++) w[u] += w2[u];
         kernel8(w, k, L->dw + at, L->dws + c, L->gs[c]);
@@ -711,7 +713,7 @@ int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
     const entry_t *ce = find(e, "config");
     float cfg[32];
     if (!ce || ce->n > 32 || t < 9) return 0;
-    memcpy(cfg, e->image + ce->off, ce->n * 4);
+    memcpy(cfg, k_image(ce->off, ce->n * 4), ce->n * 4);
     int ns = (int)cfg[0], n = ((t - 2 - 3) / 2 + 1) - 2, dim = 0, first = 0, total = 0;
     e->fast.at = e->slow.at = 0;
     float sx = (e->calibrate ? 256.0f : 2 * e->calib[0]) / 32767;  // the residual state: twice what calibration met
@@ -769,14 +771,19 @@ int encoder_run(encoder_t *e, const float *feats, int t, float *out) {
     return (n + 1) / 2;
 }
 
-const char *encoder_init(encoder_t *e, const uint8_t *image, void *pf, size_t nf, void *ps, size_t ns) {
+const char *encoder_init(encoder_t *e, void *pf, size_t nf, void *ps, size_t ns) {
     memset(e, 0, sizeof *e);
-    if (memcmp(image, "TZE1", 4)) return "not a packed model";
-    e->image = image;
+    const uint8_t *head = k_image(0, 16);
+    if (memcmp(head, "TZE1", 4)) return "not a packed model";
+    e->entries = ((const int *)head)[1];
+    size_t nd = (e->entries * sizeof(entry_t) + 63) & ~(size_t)63;
+    if (nd > ns) return "too little memory";
+    e->dir = memcpy(ps, k_image(16, (uint32_t)nd), e->entries * sizeof(entry_t));
+    ps = (uint8_t *)ps + nd; ns -= nd;
     e->block = 128;
     e->fast.p = pf; e->fast.size = nf; e->slow.p = ps; e->slow.size = ns;
     const entry_t *c = find(e, "calib");
-    if (c && c->n == ENC_CALIB) memcpy(e->calib, image + c->off, sizeof e->calib);
+    if (c && c->n == ENC_CALIB) memcpy(e->calib, k_image(c->off, sizeof e->calib), sizeof e->calib);
     else if (c) return "calibration of another version";
     for (int i = 0; i <= 1024; i++) { e->tanh_[i] = tanhf((i - 512) / 128.0f); e->sigm[i] = 1 / (1 + expf(-(i - 512) / 64.0f)); }
     for (int r = 0; r < 2; r++) for (int i = 0; i < 4096; i++) e->swoosh[r][i] = q16(2048 * swoosh_f((i - 2048) / 128.0f, r));
@@ -784,8 +791,8 @@ const char *encoder_init(encoder_t *e, const uint8_t *image, void *pf, size_t nf
     return NULL;
 }
 int encoder_crc(encoder_t *e, int i, uint32_t *hash, uint32_t *crc) {
-    const entry_t *t = (const entry_t *)(e->image + 16) + i;
-    if ((uint32_t)i >= ((const uint32_t *)e->image)[1]) return 0;
+    const entry_t *t = (const entry_t *)e->dir + i;
+    if (i >= e->entries) return 0;
     *hash = 0;
     if (t->kind != LIN4) return 1;
     e->slow.at = e->fast.at = 0;

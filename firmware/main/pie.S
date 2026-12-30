@@ -1,0 +1,144 @@
+// PIE (ESP32-S3 vector) kernels, 16 outputs at a time. All pointers must be 16-byte aligned.
+    .text
+
+// void pie_panel(const int8_t *a, const int8_t *w, void *acc, int k32)
+// 16 sums over k32 * 32 steps p of a[p] * w[p][lane], as the raw QACC (20-bit lanes: 0-7 at acc, 8-15 at acc + 32).
+// Reads 32 bytes past the end of a and w.
+    .align 4
+    .global pie_panel
+    .type pie_panel, @function
+pie_panel:
+    entry a1, 32
+    ee.zero.qacc
+    ee.vld.128.ip q0, a3, 16
+    ee.vld.128.ip q1, a3, 16
+    ee.vld.128.ip q4, a2, 16
+    ee.vld.128.ip q5, a2, 16
+    loopnez a5, .Lpanel_end
+    .irp s, 0, 2, 4, 6, 8, 10, 12, 14
+    ee.vsmulas.s8.qacc.ld.incp q0, a3, q0, q4, \s
+    ee.vsmulas.s8.qacc.ld.incp q1, a3, q1, q4, \s + 1
+    .endr
+    ee.vld.128.ip q4, a2, 16
+    .irp s, 0, 2, 4, 6, 8, 10, 12, 14
+    ee.vsmulas.s8.qacc.ld.incp q0, a3, q0, q5, \s
+    ee.vsmulas.s8.qacc.ld.incp q1, a3, q1, q5, \s + 1
+    .endr
+    ee.vld.128.ip q5, a2, 16
+.Lpanel_end:
+    ee.st.qacc_l.l.128.ip a4, 16
+    ee.st.qacc_l.h.32.ip a4, 16
+    ee.st.qacc_h.l.128.ip a4, 16
+    ee.st.qacc_h.h.32.ip a4, 4
+    retw
+    .size pie_panel, . - pie_panel
+
+// void pie_unpack_panel(const uint8_t *src, int8_t *dst, const int8_t *f, int groups, const int8_t *consts)
+// Groups of 64 steps x 16 lanes of int4 codes (offset by 8, low nibble first) to int8: (code * 16 * f[lane]) >> 7;
+// f: 16 factors per group. consts: 8, 0x0f, 0xf0, 0x80.
+    .align 4
+    .global pie_unpack_panel
+    .type pie_unpack_panel, @function
+pie_unpack_panel:
+    entry a1, 32
+    ee.vldbc.8 q4, a6
+    addi a6, a6, 1
+    ee.vldbc.8 q5, a6
+    addi a6, a6, 1
+    ee.vldbc.8 q6, a6
+    addi a6, a6, 1
+    ee.vldbc.8 q7, a6
+    movi a8, 7
+    wsr.sar a8
+    movi a9, 32
+.Lgroup:
+    ee.vld.128.ip q3, a4, 16
+    loopnez a9, .Lunpack_end
+    ee.vld.128.ip q0, a2, 16
+    ee.andq q1, q0, q5
+    ee.andq q2, q0, q6
+    ee.vsubs.s8 q1, q1, q4
+    ee.xorq q2, q2, q7
+    ee.vadds.s8 q1, q1, q1
+    ee.vadds.s8 q1, q1, q1
+    ee.vadds.s8 q1, q1, q1
+    ee.vadds.s8 q1, q1, q1
+    ee.vzip.8 q1, q2
+    ee.vmul.s8 q1, q1, q3
+    ee.vmul.s8 q2, q2, q3
+    ee.vst.128.ip q1, a3, 16
+    ee.vst.128.ip q2, a3, 16
+.Lunpack_end:
+    addi a5, a5, -1
+    bnez a5, .Lgroup
+    retw
+    .size pie_unpack_panel, . - pie_unpack_panel
+// void pie_depthwise(const int8_t *x, const int8_t *w, void *acc, int taps, int stride)
+// 16 channels: sum over taps u of x[u * stride][lane] * w[u][lane], as the raw QACC (see pie_panel).
+    .align 4
+    .global pie_depthwise
+    .type pie_depthwise, @function
+pie_depthwise:
+    entry a1, 32
+    ee.zero.qacc
+    ee.vld.128.xp q0, a2, a6
+    ee.vld.128.ip q1, a3, 16
+    loopnez a5, .Ldw_end
+    ee.vmulas.s8.qacc.ld.xp q0, a2, a6, q0, q1
+    ee.vld.128.ip q1, a3, 16
+.Ldw_end:
+    ee.st.qacc_l.l.128.ip a4, 16
+    ee.st.qacc_l.h.32.ip a4, 16
+    ee.st.qacc_h.l.128.ip a4, 16
+    ee.st.qacc_h.h.32.ip a4, 4
+    retw
+    .size pie_depthwise, . - pie_depthwise
+
+// void huff_decode(const uint32_t *in, uint8_t *out, const uint16_t *tab, int words)
+// words * 4 bytes, two int4 codes each. tab[next 12 bits] = byte | bits used << 8 (codes of up to 6 bits, LSB first).
+    .align 4
+    .global huff_decode
+    .type huff_decode, @function
+huff_decode:
+    entry a1, 32
+    l32i a8, a2, 0
+    l32i a9, a2, 4
+    addi a2, a2, 8
+    movi a10, 0
+    loopnez a5, .Lhuff_end
+    .irp i, 0, 1, 2, 3
+    ssr a10
+    src a11, a9, a8
+    extui a11, a11, 0, 12
+    addx2 a11, a11, a4
+    l16ui a11, a11, 0
+    extui a12, a11, 8, 4
+    s8i a11, a3, \i
+    add a10, a10, a12
+    bbci a10, 5, .Lfull\i
+    mov a8, a9
+    l32i a9, a2, 0
+    addi a2, a2, 4
+    addi a10, a10, -32
+.Lfull\i:
+    .endr
+    addi a3, a3, 4
+.Lhuff_end:
+    retw
+    .size huff_decode, . - huff_decode
+
+// void pie_add16(int16_t *x, const int16_t *y, int n8): x += y, saturating, n8 * 8 values, both 16-byte aligned.
+    .align 4
+    .global pie_add16
+    .type pie_add16, @function
+pie_add16:
+    entry a1, 32
+    mov a5, a2
+    loopnez a4, .Ladd_end
+    ee.vld.128.ip q0, a2, 16
+    ee.vld.128.ip q1, a3, 16
+    ee.vadds.s16 q2, q0, q1
+    ee.vst.128.ip q2, a5, 16
+.Ladd_end:
+    retw
+    .size pie_add16, . - pie_add16

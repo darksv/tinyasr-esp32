@@ -9,7 +9,8 @@ typedef struct { uint8_t *p; size_t size, at, peak; } arena_t;  // 64-byte align
 enum { ENC_LAYERS = 15, ENC_SLOTS = 8, ENC_FRONT = 4, ENC_CALIB = 1 + ENC_FRONT + ENC_LAYERS * ENC_SLOTS };
 
 typedef struct {
-    const uint8_t *image;
+    const void *dir;          // the image's directory, copied to PSRAM
+    int entries;
     arena_t fast, slow;       // internal SRAM (falls back to slow), PSRAM
     float calib[ENC_CALIB];   // largest absolute values: residual state, front end, then ENC_SLOTS per layer
     int block;                // rows of the front end computed at a time
@@ -20,8 +21,8 @@ typedef struct {
     uint16_t e16[641];
 } encoder_t;
 
-// 0, or what is wrong with the image.
-const char *encoder_init(encoder_t *e, const uint8_t *image, void *fast, size_t nfast, void *slow, size_t nslow);
+// Reads the image through k_image. 0, or what is wrong with it.
+const char *encoder_init(encoder_t *e, void *fast, size_t nfast, void *slow, size_t nslow);
 // feats: t x 80 log-mel features (t >= 9); out: 512 values for each of the returned frames (25 a second), 0: out of memory.
 int encoder_run(encoder_t *e, const float *feats, int t, float *out);
 // CRC-32 of the codes of matrix i, its name hash in *hash; 0 past the end (*hash 0: not a matrix).
